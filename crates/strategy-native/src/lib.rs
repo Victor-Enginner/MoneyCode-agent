@@ -1370,6 +1370,44 @@ pub const MATCHER_IDS: [&str; 17] = [
     "script_familia_057",
 ];
 
+/// Tipo de aposta que cada estratégia faz: a aba Ajustes agrupa e trava por ele.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BetKind {
+    /// Duas colunas `2 to 1`.
+    Coluna,
+    /// Duas dúzias.
+    Duzia,
+    /// Cor, alto/baixo ou par/ímpar (1:1, com o 0 coberto).
+    UmPraUm,
+    /// Números plenos (terminais, famílias, scripts).
+    Numero,
+}
+
+/// Tipo de aposta e nome de tela de cada id de `MATCHER_IDS`.
+pub fn matcher_kind(id: &str) -> Option<(BetKind, &'static str)> {
+    Some(match id {
+        "quebra_permanencia_coluna" => (BetKind::Coluna, "Permanência de coluna"),
+        "setor_vies" => (BetKind::Coluna, "Viés de setor (coluna)"),
+        "fibonacci_lag" => (BetKind::Coluna, "Fibonacci lag (coluna)"),
+        "quebra_numero_repetido" => (BetKind::Coluna, "Número repetido (colunas)"),
+        "quebra_permanencia_duzia" => (BetKind::Duzia, "Permanência de dúzia"),
+        "setor_vies_duzia" => (BetKind::Duzia, "Viés de setor (dúzia)"),
+        "quebra_cor_6x" => (BetKind::UmPraUm, "Quebra de cor"),
+        "quebra_alto_baixo_6x" => (BetKind::UmPraUm, "Quebra alto/baixo"),
+        "quebra_par_impar_6x" => (BetKind::UmPraUm, "Quebra par/ímpar"),
+        "cluster_terminal" => (BetKind::Numero, "Cluster de terminal"),
+        "cluster_final" => (BetKind::Numero, "Cluster de final"),
+        "terminal_quente" => (BetKind::Numero, "Terminal quente"),
+        "invictor_conservadora" => (BetKind::Numero, "Invictor conservadora"),
+        "invictor_arrojada" => (BetKind::Numero, "Invictor arrojada"),
+        "script_espelhos_gemeos" => (BetKind::Numero, "Espelhos & Gêmeos"),
+        "script_familia_369" => (BetKind::Numero, "Família 3-6-9"),
+        "script_familia_057" => (BetKind::Numero, "Família 0-5-7"),
+        _ => return None,
+    })
+}
+
 /// Ajuste completo da leitura de padrões: faixas de repetição + interruptores.
 ///
 /// As faixas vêm achatadas no JSON (`coluna`, `duzia`, ...) para o arquivo ficar
@@ -1433,6 +1471,16 @@ pub fn default_matchers() -> Vec<Arc<dyn Matcher>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toda_estrategia_tem_tipo_de_aposta() {
+        for id in MATCHER_IDS {
+            assert!(matcher_kind(id).is_some(), "{id} sem tipo");
+        }
+        assert_eq!(matcher_kind("terminal_quente").map(|k| k.0), Some(BetKind::Numero));
+        assert_eq!(matcher_kind("quebra_numero_repetido").map(|k| k.0), Some(BetKind::Coluna));
+        assert_eq!(matcher_kind("nao_existe"), None);
+    }
 
     #[test]
     fn quebra_coluna_triggers_on_true_column_streak_4_to_6_and_covers_other_two() {

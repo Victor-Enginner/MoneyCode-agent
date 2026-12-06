@@ -21,6 +21,10 @@ Thumbs.db
 config/tuning.json
 config/telegram.json
 config/stake.json
+config/operacao.json
+config/operacao.json.tmp
+/ui/console/node_modules/
+/ui/console/dist/
 config/paths.ps1
 /chrome-profile/
 *.lnk
