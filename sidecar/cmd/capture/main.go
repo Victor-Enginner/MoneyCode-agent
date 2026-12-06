@@ -597,6 +597,11 @@ func runCaptureSession(ctx context.Context, opts captureOptions, corr *wsdecap.C
 	hub.cdpClient = client
 	hub.mu.Unlock()
 
+	var recarga Recarregador
+	vigiaCtx, paraVigia := context.WithCancel(ctx)
+	defer paraVigia()
+	go vigiaSessao(vigiaCtx, client, &recarga, hub)
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -608,10 +613,36 @@ func runCaptureSession(ctx context.Context, opts captureOptions, corr *wsdecap.C
 			}
 			switch ev.Method {
 			case "Target.attachedToTarget":
+				if ti, ok := ev.Params["targetInfo"].(map[string]any); ok {
+					tt, _ := ti["type"].(string)
+					tu, _ := ti["url"].(string)
+					sid, _ := ev.Params["sessionId"].(string)
+					if paginaDaMesa(tt, tu) {
+						recarga.RegistraPagina(sid, tu)
+					} else if tt == "iframe" {
+						marcaSuspeita(&recarga, tu)
+					}
+				}
 				if err := client.HandleAttached(ev); err != nil {
 					errLogger("attach_target", err.Error())
 				}
+			case "Target.targetInfoChanged":
+				if ti, ok := ev.Params["targetInfo"].(map[string]any); ok {
+					tt, _ := ti["type"].(string)
+					tu, _ := ti["url"].(string)
+					if paginaDaMesa(tt, tu) {
+						recarga.RegistraPagina("", tu)
+					} else if tt == "iframe" {
+						marcaSuspeita(&recarga, tu)
+					}
+				}
 			case "Page.frameNavigated", "Page.loadEventFired":
+				if fr, ok := ev.Params["frame"].(map[string]any); ok {
+					if parent, _ := fr["parentId"].(string); parent != "" {
+						fu, _ := fr["url"].(string)
+						marcaSuspeita(&recarga, fu)
+					}
+				}
 				client.ReEvaluateObserver(ev.SessionID)
 			case "Network.webSocketCreated":
 				reqID, _ := ev.Params["requestId"].(string)
