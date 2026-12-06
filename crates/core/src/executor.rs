@@ -6,7 +6,7 @@
 use crate::dag::Plan;
 use monster_risk::{decompose, DEFAULT_CHIP_DENOMS_CENTS};
 use monster_store::{
-    insert_error, insert_fill, insert_intent, IntentDecision, NewFill,
+    insert_error, insert_fill, insert_intent, update_intent_decision, IntentDecision, NewFill,
     NewIntent, SqlitePool, StoreError,
 };
 use monster_strategy_native::Cover;
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 /// Modo de operação do executor (§1.5: `--dry-run` é o default obrigatório).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -264,6 +264,8 @@ struct DryRunState {
     slip_stale_reads: u32,
     /// Cliques que o pano engole (animação da pilha em andamento) em vez de virar ficha.
     swallow_chips: u32,
+    /// Quantas vezes uma ficha foi selecionada no chip-rack.
+    chip_selections: u64,
 }
 
 /// Atuador determinístico para modo `--dry-run` (§1.5 e §15.5).
@@ -331,6 +333,11 @@ impl DryRunActuator {
     pub fn cleared_count(&self) -> u64 {
         self.inner.lock().map(|g| g.cleared_count).unwrap_or(0)
     }
+
+    /// Seleções de ficha no chip-rack (cada troca de ficha conta uma).
+    pub fn chip_selections(&self) -> u64 {
+        self.inner.lock().map(|g| g.chip_selections).unwrap_or(0)
+    }
 }
 
 impl CdpActuator for DryRunActuator {
@@ -359,6 +366,7 @@ impl CdpActuator for DryRunActuator {
             .map_err(|_| ExecError::CdpTransport("mutex poisoned".to_string()))?;
         g.clicks.push((x, y));
         g.selected_chip_cents = Some(denom_cents);
+        g.chip_selections += 1;
         Ok(())
     }
 
@@ -449,6 +457,8 @@ pub struct LiveTableTelemetry {
 pub struct LiveHttpActuator {
     sidecar_addr: String,
     staged_state: Arc<Mutex<(Option<u64>, u64)>>,
+    /// Último instante em que um clique de aposta ainda é pedido nesta rodada.
+    round_deadline: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 impl LiveHttpActuator {
@@ -457,6 +467,7 @@ impl LiveHttpActuator {
         Self {
             sidecar_addr: sidecar_addr.into(),
             staged_state: Arc::new(Mutex::new((None, 0))),
+            round_deadline: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -523,6 +534,13 @@ impl LiveHttpActuator {
         })
     }
 
+    /// Define o prazo de cliques da rodada (ver `CLICK_CUTOFF_AFTER_SPIN_MS`).
+    pub fn set_round_deadline(&self, deadline: Option<std::time::Instant>) {
+        if let Ok(mut g) = self.round_deadline.lock() {
+            *g = deadline;
+        }
+    }
+
     fn post_target_click(&self, target: &str, x: i32, y: i32) -> Result<(), ExecError> {
         self.post_target_click_repeat(target, x, y, 1)
     }
@@ -538,6 +556,14 @@ impl LiveHttpActuator {
         use std::io::{Read, Write};
         use std::net::TcpStream;
 
+        // Mesa fechando: clique pedido agora cai depois do "NO MORE BETS" ou na rodada seguinte.
+        // O que já entrou fica (ADR 0007); o resto da entrada não é clicado.
+        let deadline = self.round_deadline.lock().ok().and_then(|g| *g);
+        if target != "clear" && window_closing(deadline, std::time::Instant::now()) {
+            eprintln!("[EXEC-DIAG] janela da mesa fechando — clique em {target} NÃO enviado");
+            return Err(ExecError::CdpTransport(format!("janela fechando: {target} não clicado")));
+        }
+
         let body = format!(r#"{{"target":"{target}","x":{x},"y":{y},"repeat":{repeat}}}"#);
         let req = format!(
             "POST /act/click HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -547,7 +573,7 @@ impl LiveHttpActuator {
         );
         let mut stream = TcpStream::connect(&self.sidecar_addr)
             .map_err(|e| ExecError::CdpTransport(e.to_string()))?;
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
         stream
             .write_all(req.as_bytes())
             .map_err(|e| ExecError::CdpTransport(e.to_string()))?;
@@ -708,49 +734,21 @@ fn parse_preview(body: &str) -> Result<u64, ExecError> {
         .ok_or_else(|| ExecError::CdpTransport("preview sem preview_cents".to_string()))?;
     Ok(cents.max(0) as u64)
 }
-/// Ordem de cliques agrupada por denominação (maior primeiro): `(ficha, coberturas)`, com a
-/// cobertura repetida uma vez por ficha, na ordem do plano. Cada ficha é selecionada uma vez.
-pub fn click_groups(covers: &[(Cover, u64)], denoms: &[u64]) -> Vec<(u64, Vec<Cover>)> {
-    let mut groups: Vec<(u64, Vec<Cover>)> = Vec::new();
-    for (cover, cents) in covers {
-        for (denom, n) in decompose(*cents, denoms) {
-            let idx = match groups.iter().position(|(d, _)| *d == denom) {
-                Some(i) => i,
-                None => {
-                    groups.push((denom, Vec::new()));
-                    groups.len() - 1
-                }
-            };
-            groups[idx].1.extend(std::iter::repeat_n(*cover, usize::from(n)));
-        }
-    }
-    groups.sort_by(|a, b| b.0.cmp(&a.0));
-    groups
-}
-
-/// Clica as fichas de um grupo (ficha já selecionada), juntando repetições seguidas da mesma
-/// cobertura num único pedido ao sidecar.
-fn click_units(cdp: &dyn CdpActuator, cal: &Calibration, units: &[Cover]) -> Result<(), ExecError> {
-    let mut i = 0;
-    while i < units.len() {
-        let mut j = i + 1;
-        while j < units.len() && units[j] == units[i] {
-            j += 1;
-        }
-        cdp.click_cover_repeat(&units[i], cal, (j - i) as u32)?;
-        i = j;
-    }
-    Ok(())
-}
-
 const SETTLE_POLL_MS: u64 = 70;
 const SETTLE_DEADLINE_MS: u64 = 1_200;
 /// Espera do saldo da mesa refletir as fichas postas.
 const BALANCE_CONFIRM_MS: u64 = 1_500;
-/// Segunda olhada no slip antes de concluir que uma cobertura não pegou na mesa.
-const COVER_RECHECK_MS: u64 = 2_000;
 /// Teto de espera para a mesa da rodada anterior sumir antes de apostar (live).
 pub const TABLE_CLEAR_WAIT_MS: u64 = 8_000;
+/// Prazo de cliques contado de quando o core recebe o giro (fita). Medido em 17/11: a fita
+/// chega ~3,9 s depois do resultado e a mesa fecha ~21,1 s depois dele, ou seja ~17,2 s depois
+/// da fita. Com 2 s de margem (§1.12), o último clique sai até 15 s depois da fita.
+pub const CLICK_CUTOFF_AFTER_SPIN_MS: u64 = 15_000;
+
+/// A janela de cliques já fechou?
+pub fn window_closing(deadline: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    deadline.is_some_and(|d| now >= d)
+}
 
 /// O saldo confirma que `expected` centavos entraram no pano desde `before`? Espera até 1,5 s
 /// o saldo da mesa refletir as fichas. Em 17/11 o slip leu 0 com R$ 11,00 no pano (o operador
@@ -791,11 +789,7 @@ fn read_settled_for(cdp: &dyn CdpActuator, expected: u64, deadline_ms: u64) -> R
         match cdp.read_bet_total() {
             Ok(seen) => {
                 last = Some(seen);
-                // Acima do esperado o bilhete não desce (o bot nunca tira ficha, ADR 0007):
-                // é ficha do operador e esperar o prazo inteiro só queimava a janela (P1).
-                // Com `expected == 0` (mesa da rodada anterior sumindo) o pano ainda pode
-                // descer sozinho, então ali continua esperando o zero.
-                if seen == expected || (expected > 0 && seen > expected) {
+                if seen == expected {
                     return Ok(seen);
                 }
             }
@@ -888,70 +882,32 @@ pub fn place(
         Err(e) => return Err(ExecError::Store(e)),
     };
 
-    // 2. Aplica as fichas AGRUPADAS POR DENOMINAÇÃO (P6, auditoria de 18/11): seleciona cada
-    // ficha uma vez só e põe todas as fichas dela em todas as coberturas antes de trocar.
-    // 180¢ em col:1 + col:2 caiu de 8 para 4 trocas de ficha. A conferência passa a ser feita
-    // após cada grupo de denominação, sobre o acumulado da mesa.
-    let groups = click_groups(&plan.covers, &cal.denoms);
+    // 2. Fichas AGRUPADAS por denominação: seleciona cada ficha UMA vez e clica em todas as
+    // coberturas que levam aquela ficha. No gale de coluna (1,80 = 1,00+0,50+0,20+0,10) o bot
+    // trocava de ficha 8 vezes, conferia o slip no meio e reclicava: lento e confuso (17/11).
+    // Sem conferência por cobertura e sem reclique: uma conferência só, no final.
     let verify_each = plan.covers.len() <= PER_COVER_VERIFY_MAX;
     let balance_before = cdp.read_balance();
     info!(intent_id, balance_before = ?balance_before, total = plan.total_cents, "[EXECUTOR] saldo antes dos cliques");
     eprintln!("[EXEC-DIAG] {} degrau {} | aposta {}¢ | saldo antes {:?}¢", plan.strategy_id, plan.ladder_step, plan.total_cents, balance_before);
-    let apply_started = std::time::Instant::now();
-    let applied = (|| -> Result<(), ExecError> {
-    for (cover, _) in &plan.covers {
+    let mut by_denom: Vec<(u64, Vec<(Cover, u8)>)> = Vec::new();
+    for (cover, cents) in &plan.covers {
         let _ = cal.coords(cover)?;
-    }
-    let mut placed: u64 = 0;
-    for (denom, units) in &groups {
-        cdp.click_chip(*denom, cal)?;
-        click_units(cdp, cal, units)?;
-        let group_start = placed;
-        placed += denom * units.len() as u64;
-        if !verify_each {
-            continue;
-        }
-        let mut seen = read_settled(cdp, placed)?;
-        eprintln!("[EXEC-DIAG] após ficha {}¢ x{}: bilhete {}¢ (esperado {}¢)", denom, units.len(), seen, placed);
-        if seen >= placed {
-            // Igual: tudo certo. Acima: ficha do operador — o bot nunca tira ficha (ADR 0007),
-            // então o bilhete não vai descer; esperar mais não muda nada (P1).
-            continue;
-        }
-        // Slip abaixo, mas o saldo caiu exatamente o esperado: quem errou foi a leitura do slip.
-        if balance_confirms(cdp, balance_before, placed) {
-            eprintln!("[EXEC-DIAG] bilhete {}¢ diverge, mas o saldo confirma {}¢ no pano — segue", seen, placed);
-            continue;
-        }
-        // Faltam fichas DESTE grupo (múltiplo exato da ficha): pode ser slip lento ou clique
-        // engolido pela animação. Olha de novo; se continuar faltando, clica só as que faltam.
-        if seen >= group_start && (seen - group_start) % denom == 0 {
-            seen = read_settled_for(cdp, placed, COVER_RECHECK_MS)?;
-            if seen < placed && seen >= group_start && (seen - group_start) % denom == 0 {
-                let done = ((seen - group_start) / denom) as usize;
-                warn!(denom, seen, expected = placed, "fichas não pegaram na mesa: clicando de novo só elas");
-                eprintln!("[EXEC-DIAG] {} ficha(s) de {}¢ não pegaram (bilhete {}¢) — clicando de novo só elas", units.len() - done, denom, seen);
-                click_units(cdp, cal, &units[done..])?;
-                seen = read_settled(cdp, placed)?;
+        for (denom, n) in decompose(*cents, &cal.denoms) {
+            match by_denom.iter_mut().find(|(d, _)| *d == denom) {
+                Some((_, list)) => list.push((*cover, n)),
+                None => by_denom.push((denom, vec![(*cover, n)])),
             }
         }
-        if seen >= placed {
-            continue;
-        }
-        // Qualquer outra falta: registra e segue. Nada é desfeito (ADR 0007); a leitura final
-        // e a conferência de extrato mostram o valor real.
-        let elapsed_ms = apply_started.elapsed().as_millis();
-        eprintln!("[EXEC-DIAG] ficha {}¢: bilhete {}¢ x esperado {}¢ (faltou ficha) — segue sem tirar ficha", denom, seen, placed);
-        let _ = insert_error(
-            pool,
-            "cover_mismatch",
-            &format!(
-                "intent={intent_id} ficha={denom}x{} lido={seen} esperado={placed} ms={elapsed_ms}",
-                units.len()
-            ),
-            now_ms,
-        );
     }
+    by_denom.sort_by(|a, b| b.0.cmp(&a.0));
+    let applied = (|| -> Result<(), ExecError> {
+        for (denom, list) in &by_denom {
+            cdp.click_chip(*denom, cal)?;
+            for (cover, n) in list {
+                cdp.click_cover_repeat(cover, cal, u32::from(*n))?;
+            }
+        }
         Ok(())
     })();
     if let Err(err) = applied {
@@ -970,9 +926,7 @@ pub fn place(
     let mut preview = read_settled_for(cdp, plan.total_cents, final_settle_ms(plan.covers.len()))?;
     info!(intent_id, slip = preview, expected = plan.total_cents, "[EXECUTOR] leitura final do slip");
     eprintln!("[EXEC-DIAG] final: bilhete {}¢ (esperado {}¢) | saldo {:?}¢", preview, plan.total_cents, cdp.read_balance());
-    // Só faz sentido pedir o saldo quando o bilhete ficou ABAIXO: acima é ficha do operador e o
-    // saldo também mexeu com ela, então a espera de 1,5 s nunca confirmaria nada (P1).
-    if preview + 1 < plan.total_cents
+    if (preview as i64 - plan.total_cents as i64).abs() > 1
         && balance_confirms(cdp, balance_before, plan.total_cents)
     {
         warn!(intent_id, slip = preview, expected = plan.total_cents, "slip divergente, mas o saldo caiu exatamente a aposta: vale o saldo");
@@ -982,6 +936,18 @@ pub fn place(
     // Entrada de número NUNCA é desfeita (decisão do operador em 15/11/2026, ADR 0006): com 20
     // plenos, desfazer custava a entrada inteira por 1-2 fichas que não pegaram. Segue com o que
     // ficou na mesa, registra a diferença e a conferência de extrato mostra o valor real.
+    // Nada entrou (bilhete em 0 e saldo intacto): a mesa recusou os cliques. Não é aposta feita.
+    let balance_now = cdp.read_balance();
+    let untouched = match (balance_before, balance_now) {
+        (Some(b), Some(n)) => (b - n).abs() <= 1,
+        _ => true,
+    };
+    if preview == 0 && untouched {
+        eprintln!("[EXEC-DIAG] nenhuma ficha entrou (bilhete 0, saldo intacto) — entrada NÃO feita");
+        update_intent_decision(pool, intent_id, IntentDecision::Aborted, Some("nothing_placed"))?;
+        let _ = insert_error(pool, "nothing_placed", &format!("intent={intent_id} expected={}", plan.total_cents), now_ms);
+        return Err(ExecError::PreviewMismatch { preview: 0, expected: plan.total_cents });
+    }
     if preview + 1 < plan.total_cents {
         warn!(preview, expected = plan.total_cents, intent_id, "entrada com ficha do bot faltando: segue sem desfazer");
         eprintln!(
@@ -1345,7 +1311,7 @@ mod slip_settle_tests {
     /// 14/11: `lido=20 esperado=40` x12 — a 2a dúzia não pegou e o bot desfazia tudo. Agora
     /// reclica só a cobertura que faltou e a entrada sai completa, sem UNDO.
     #[test]
-    fn cobertura_que_nao_pegou_e_reclicada_sem_desfazer_a_entrada() {
+    fn cobertura_que_nao_pegou_segue_sem_reclique_nem_undo() {
         let pool = init_pool(":memory:").expect("pool");
         let cdp = DryRunActuator::new();
         cdp.set_swallow_chips(1); // a mesa engole o primeiro clique de cobertura
@@ -1360,10 +1326,37 @@ mod slip_settle_tests {
             covers: vec![(Cover::Dozen(1), 20), (Cover::Dozen(3), 20)],
             chips_per_cover: vec![(20, 1)],
         };
+        // 17/11: sem reclique (atrasava ~5 s por coluna e arriscava ficha em dobro). A entrada
+        // segue com o que pegou, sem UNDO, e a falta fica registrada.
         let fills = place(&pool, &cdp, &plan, &Calibration::default(), &KillSwitch::new(), 5)
             .expect("entrada confirmada");
-        assert_eq!(fills.preview_cents, 40);
+        assert_eq!(fills.preview_cents, 20, "uma dúzia pegou, a outra fica registrada como falta");
         assert_eq!(cdp.cleared_count(), 0, "nenhum UNDO");
+        assert_eq!(cdp.confirmed_count(), 1, "sem clique repetido");
+    }
+
+    /// 17/11: gale 3 de coluna (1,80 por coluna = 1,00+0,50+0,20+0,10). Cada ficha é
+    /// selecionada UMA vez e vai para as duas colunas: 4 seleções, não 8.
+    #[test]
+    fn gale_de_coluna_seleciona_cada_ficha_uma_vez() {
+        let pool = init_pool(":memory:").expect("pool");
+        let cdp = DryRunActuator::new();
+        let plan = Plan {
+            spin_id: "gale3".to_string(),
+            strategy_id: "quebra_permanencia_coluna".to_string(),
+            ladder_step: 3,
+            stake_per_cover_cents: 180,
+            total_cents: 360,
+            ev_cents: 0,
+            confidence: 0.99,
+            covers: vec![(Cover::Col(1), 180), (Cover::Col(3), 180)],
+            chips_per_cover: vec![(100, 1), (50, 1), (20, 1), (10, 1)],
+        };
+        let fills = place(&pool, &cdp, &plan, &Calibration::default(), &KillSwitch::new(), 10)
+            .expect("gale confirmado");
+        assert_eq!(fills.preview_cents, 360);
+        assert_eq!(cdp.chip_selections(), 4, "uma seleção por ficha");
+        assert_eq!(cdp.cleared_count(), 0);
     }
 
     /// Cobertura de fora com slip atrasado mostrando a cobertura anterior: não completa.
@@ -1468,94 +1461,26 @@ mod slip_settle_tests {
 }
 
 #[cfg(test)]
-mod auditoria_18_11_tests {
+mod janela_tests {
     use super::*;
-    use monster_store::init_pool;
-    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
 
-    /// Conta quantas vezes a ficha é trocada no rack.
-    struct ContaFichas {
-        inner: DryRunActuator,
-        trocas: AtomicU32,
-    }
-    impl CdpActuator for ContaFichas {
-        fn click(&self, x: i32, y: i32) -> Result<(), ExecError> {
-            self.inner.click(x, y)
-        }
-        fn click_chip(&self, d: u64, cal: &Calibration) -> Result<(), ExecError> {
-            self.trocas.fetch_add(1, SeqCst);
-            self.inner.click_chip(d, cal)
-        }
-        fn read_bet_total(&self) -> Result<u64, ExecError> {
-            self.inner.read_bet_total()
-        }
-        fn clear_bets(&self, cal: &Calibration) -> Result<(), ExecError> {
-            self.inner.clear_bets(cal)
-        }
-        fn confirm(&self, cal: &Calibration) -> Result<(), ExecError> {
-            self.inner.confirm(cal)
-        }
-        fn collect_acks(&self, plan: &Plan) -> Result<Vec<CoverAck>, ExecError> {
-            self.inner.collect_acks(plan)
-        }
-    }
-
-    fn plano_colunas(por_coluna: u64) -> Plan {
-        Plan {
-            spin_id: "aud".to_string(),
-            strategy_id: "quebra_permanencia_coluna".to_string(),
-            ladder_step: 3,
-            stake_per_cover_cents: por_coluna,
-            total_cents: por_coluna * 2,
-            ev_cents: 0,
-            confidence: 0.7,
-            covers: vec![(Cover::Col(1), por_coluna), (Cover::Col(2), por_coluna)],
-            chips_per_cover: vec![(por_coluna, 1)],
-        }
-    }
-
-    /// P6: 180¢ por coluna (100+50+20+10) em duas colunas — 4 trocas de ficha, não 8.
+    /// Problema 2 (18/11): clique depois do prazo da rodada não é enviado ao sidecar.
     #[test]
-    fn fichas_agrupadas_por_denominacao() {
-        let groups = click_groups(&plano_colunas(180).covers, &[10, 20, 50, 100]);
-        let denoms: Vec<u64> = groups.iter().map(|g| g.0).collect();
-        assert_eq!(denoms, vec![100, 50, 20, 10]);
-        assert!(groups.iter().all(|g| g.1 == vec![Cover::Col(1), Cover::Col(2)]));
+    fn clique_fora_do_prazo_nao_e_enviado() {
+        let t0 = Instant::now();
+        assert!(!window_closing(None, t0), "sem prazo, clica");
+        assert!(!window_closing(Some(t0 + Duration::from_millis(500)), t0));
+        assert!(window_closing(Some(t0), t0 + Duration::from_millis(1)));
 
-        let pool = init_pool(":memory:").expect("pool");
-        let cdp = ContaFichas { inner: DryRunActuator::new(), trocas: AtomicU32::new(0) };
-        let cal = Calibration { denoms: vec![10, 20, 50, 100], ..Calibration::default() };
-        let fills = place(&pool, &cdp, &plano_colunas(180), &cal, &KillSwitch::new(), 1)
-            .expect("entrada confirmada");
-        assert_eq!(fills.preview_cents, 360);
-        assert_eq!(cdp.trocas.load(SeqCst), 4);
+        // Atuador live com prazo vencido recusa antes de abrir conexão (porta inválida prova isso).
+        let live = LiveHttpActuator::new("127.0.0.1:1");
+        live.set_round_deadline(Some(t0));
+        let err = live.click_chip(10, &Calibration::default()).expect_err("prazo vencido");
+        assert!(format!("{err:?}").contains("janela fechando"), "{err:?}");
     }
 
-    /// P6: ficha engolida no meio do grupo é recolocada só ela, sem passar do total.
-    #[test]
-    fn ficha_engolida_no_grupo_e_recolocada() {
-        let pool = init_pool(":memory:").expect("pool");
-        let cdp = DryRunActuator::new();
-        cdp.set_swallow_chips(1);
-        let cal = Calibration { denoms: vec![10, 20, 50, 100], ..Calibration::default() };
-        let fills = place(&pool, &cdp, &plano_colunas(60), &cal, &KillSwitch::new(), 2)
-            .expect("entrada confirmada");
-        assert_eq!(fills.preview_cents, 120);
-        assert_eq!(cdp.cleared_count(), 0);
-    }
-
-    /// P1: operador com fichas a mais no pano — o bot não queima a janela esperando o bilhete
-    /// "descer" (antes: ~2,7 s por cobertura).
-    #[test]
-    fn ficha_do_operador_nao_atrasa_a_entrada() {
-        let pool = init_pool(":memory:").expect("pool");
-        let cdp = DryRunActuator::new();
-        cdp.set_forced_preview_delta(200);
-        let cal = Calibration { denoms: vec![10, 20, 50, 100], ..Calibration::default() };
-        let t = std::time::Instant::now();
-        let _ = place(&pool, &cdp, &plano_colunas(60), &cal, &KillSwitch::new(), 3);
-        let ms = t.elapsed().as_millis();
-        assert!(ms < 1_000, "entrada com ficha do operador levou {ms} ms");
-        assert_eq!(cdp.cleared_count(), 0, "bot nunca tira ficha");
-    }
+    /// 15 s depois da fita = ~18,9 s depois do resultado: 2 s antes do fechamento (~21,1 s).
+    /// Checado em tempo de compilação: mudar o corte para além disso não compila.
+    const _: () = assert!(3_900 + CLICK_CUTOFF_AFTER_SPIN_MS + 2_000 <= 21_100);
 }

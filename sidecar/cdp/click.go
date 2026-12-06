@@ -84,20 +84,17 @@ func (c *Client) RequestTargetCoords(sid string, target string, fallbackX, fallb
   const fbX = %d, fbY = %d;
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
+  // Aberta SÓ com a mensagem de apostas abertas. Medido em 17/11: entre "No more bets" e o
+  // próximo "Place your bets" a mesa passa ~17 s SEM mensagem (bola girando + resultado); antes
+  // isso contava como "aberta" e o bot clicava na mesa fechada (cliques engolidos).
   const isRoundOpenNow = () => {
     const bodyTxt = (document.body && document.body.innerText) || '';
-    if (/PLACE YOUR BETS|FA[CÇ]A SUAS APOSTAS|FA[CÇ]AM SUAS APOSTAS/i.test(bodyTxt)) {
-      return true;
-    }
-    if (/WAIT FOR THE NEXT ROUND|NO MORE BETS|AGUARDE A PR[OÓ]XIMA|N[AÃ]O H[AÁ] MAIS APOSTAS|SEM MAIS APOSTAS/i.test(bodyTxt)) {
-      return false;
-    }
-    return true;
+    return /PLACE YOUR BETS|LAST BETS|FA[CÇ]A[MS]? SUAS APOSTAS|[UÚ]LTIMAS APOSTAS/i.test(bodyTxt);
   };
 
   if (target !== 'clear') {
     let waited = false;
-    for (let wait = 0; wait < 75; wait++) {
+    for (let wait = 0; wait < 14; wait++) {
       if (isRoundOpenNow()) break;
       waited = true;
       await sleep(150);
@@ -430,14 +427,8 @@ const BetReaderJS = `(() => {
     const gcMatch = bodyTxt.match(/(?:Game Code|C[oó]digo do Jogo)\s*[:\s]*(\d{5,16})/i);
     if (gcMatch) gameCode = gcMatch[1];
 
-    let roundOpen = false;
-    if (/PLACE YOUR BETS|FA[CÇ]A SUAS APOSTAS|FA[CÇ]AM SUAS APOSTAS/i.test(bodyTxt)) {
-      roundOpen = true;
-    } else if (/WAIT FOR THE NEXT ROUND|NO MORE BETS|AGUARDE A PR[OÓ]XIMA|N[AÃ]O H[AÁ] MAIS APOSTAS|SEM MAIS APOSTAS/i.test(bodyTxt)) {
-      roundOpen = false;
-    } else if (balCents !== null) {
-      roundOpen = true;
-    }
+    // Mesma regra do clique: aberta só com a mensagem de apostas abertas na tela.
+    const roundOpen = /PLACE YOUR BETS|LAST BETS|FA[CÇ]A[MS]? SUAS APOSTAS|[UÚ]LTIMAS APOSTAS/i.test(bodyTxt);
 
     const nums = Array.isArray(window.__monster_last_nums) ? window.__monster_last_nums : [];
     if (typeof window.__emit === 'function') {

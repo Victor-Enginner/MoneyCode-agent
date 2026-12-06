@@ -1,0 +1,65 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Tema do Console: mesmos tokens do painel atual (ui/live.html), contraste AA no texto. */
+@import "tailwindcss";
+
+@theme {
+  --color-bg: #000000;
+  --color-panel: #070708;
+  --color-panel-2: #0d0d10;
+  --color-line: #1f1f24;
+  --color-line-2: #2e2e36;
+  --color-fg: #f5f5f7;
+  /* texto secundário: 7,4:1 sobre o fundo */
+  --color-muted: #a1a1ad;
+  /* só para bordas e marcas, nunca para texto */
+  --color-dim: #55555f;
+  --color-ok: #39ff14;
+  --color-warn: #ffd60a;
+  --color-bad: #ff4d7a;
+  --color-info: #5ac8fa;
+  --color-roulette-red: #e0003c;
+  --color-roulette-black: #1b1b1f;
+  --color-roulette-green: #14a30a;
+
+  --font-sans: Inter, "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  background: var(--color-bg);
+  color: var(--color-fg);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Grade discreta de fundo (FUI), sem custo de animação. */
+.fui-grid {
+  background-image:
+    linear-gradient(to right, rgb(255 255 255 / 0.025) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(255 255 255 / 0.025) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-info);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

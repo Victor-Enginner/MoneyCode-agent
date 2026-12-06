@@ -303,7 +303,8 @@ drained:
 				finalX = res.X
 				finalY = res.Y
 			}
-		case <-time.After(12 * time.Second):
+		// a mesa pode levar ~22 s do resultado até abrir a próxima rodada (o clique espera abrir)
+		case <-time.After(25 * time.Second):
 			log.Printf("[click-cdp] timeout aguardando click_resolved para target=%s", req.Target)
 		}
 		// Aposta jamais é confirmada em coordenada cega: se o pano não informou onde está o alvo,

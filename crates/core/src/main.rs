@@ -7,6 +7,8 @@ use monster_capture::{CaptureSource, SpinBus, StreamClient, DEFAULT_STREAM_ADDR}
 use monster_core::balance_audit::{BalanceWatch, WatchEvent};
 use monster_core::caution::{Caution, CautionChange};
 use monster_core::money_guard::{GuardEvent, MoneyGuard};
+use monster_core::operacao::{Operacao, Origem, ALLOWED_BASES};
+use monster_core::saude::Saude;
 use monster_core::shadow::{ShadowRunner, ShadowSettle, ShadowStats, SHADOW_CARDS};
 use monster_core::{
     boot_reconcile, build_brain_snapshot, evaluate_all_matchers_history,
@@ -28,7 +30,9 @@ use monster_store::{
     all_ladder_steps, init_pool, insert_error, upsert_ladder_state, insert_intent, insert_spin, IntentDecision, NewIntent, NewSpin,
     SpinSource, SqlitePool,
 };
-use monster_strategy_native::{gale_cover, matcher_id_static, ForcedGale, Matcher, MatcherTuning, MATCHER_IDS};
+use monster_strategy_native::{
+    gale_cover, matcher_id_static, matcher_kind, ForcedGale, Matcher, MatcherTuning, MATCHER_IDS,
+};
 use monster_ui::{DivergenceDto, FuiController, SettlementDto, ShadowDto};
 use std::env;
 use std::io::{Read, Write};
@@ -58,39 +62,38 @@ fn tuning_path() -> String {
     project_path("config/tuning.json")
 }
 
-/// Lê o ajuste salvo; qualquer arquivo corrompido ou fora de faixa volta ao padrão do §8
-/// em vez de derrubar o boot com matcher inválido.
-fn load_sequence_tuning(path: &str) -> MatcherTuning {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return MatcherTuning::default();
-    };
-    match serde_json::from_str::<MatcherTuning>(&raw) {
-        Ok(t) => match t.validate() {
-            Ok(()) => {
-                println!("[TUNING] ajuste de sequências carregado de {path}");
-                t
-            }
-            Err(err) => {
-                eprintln!("[TUNING] {path} rejeitado ({err}) — voltando ao padrão");
-                MatcherTuning::default()
-            }
-        },
-        Err(err) => {
-            eprintln!("[TUNING] {path} ilegível ({err}) — voltando ao padrão");
-            MatcherTuning::default()
-        }
-    }
+/// Configuração única do operador (aba Ajustes). Substitui `tuning.json` + `stake.json`.
+fn operacao_path() -> std::path::PathBuf {
+    monster_root().join("config/operacao.json")
 }
 
-/// Persiste o ajuste aplicado. Falha de escrita é reportada mas não reverte a sessão:
-/// o operador prefere o gatilho novo em memória a voltar ao antigo sem aviso.
-fn save_sequence_tuning(path: &str, tuning: &MatcherTuning) -> std::io::Result<()> {
-    if let Some(dir) = std::path::Path::new(path).parent() {
-        std::fs::create_dir_all(dir)?;
+/// Carrega `operacao.json` (ou migra os arquivos antigos) e grava o arquivo novo quando
+/// ele ainda não existe. Arquivo inválido é avisado e NÃO é sobrescrito.
+fn load_operacao() -> Operacao {
+    let path = operacao_path();
+    let (op, origem) = Operacao::load_or_migrate(
+        &path,
+        std::path::Path::new(&tuning_path()),
+        std::path::Path::new(&stake_path()),
+    );
+    match &origem {
+        Origem::Arquivo => println!("[AJUSTES] configuração lida de {}", path.display()),
+        Origem::Migrada | Origem::Padrao => {
+            let de = if origem == Origem::Migrada { "tuning.json + stake.json" } else { "padrão do binário" };
+            match op.save(&path) {
+                Ok(()) => println!("[AJUSTES] {} criado a partir de {de}", path.display()),
+                Err(err) => eprintln!("[AJUSTES] não consegui criar {}: {err}", path.display()),
+            }
+        }
+        Origem::Invalida(err) => eprintln!(
+            "[AJUSTES] {} inválido ({err}); usando tuning.json + stake.json até a aba Ajustes salvar de novo",
+            path.display()
+        ),
     }
-    let body = serde_json::to_string_pretty(tuning)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    std::fs::write(path, body)
+    if op.apenas_por_fora {
+        println!("[AJUSTES] só apostas por fora: estratégias de número desligadas");
+    }
+    op
 }
 
 /// Snapshot do ajuste vigente (o guarda é `Copy`, então solta o lock imediatamente).
@@ -115,9 +118,6 @@ fn stake_path() -> String {
     project_path("config/stake.json")
 }
 
-/// Fichas que o operador pode escolher na FUI (centavos). Fora desta lista é recusado:
-/// cada valor muda a escada e precisa passar pelo Monte Carlo do §13.
-const ALLOWED_BASES: [u64; 5] = [10, 20, 40, 50, 100];
 
 /// Janela mínima entre entradas, mesmo sem Game Code (WS + fita duplicando o mesmo giro).
 const MIN_ENTRY_GAP_MS: i64 = 15_000;
@@ -390,43 +390,6 @@ fn is_same_round(round_key: &str, last_round: &str, last_entry_at_ms: i64, now_m
 }
 
 
-/// Lê a ficha salva; valor inválido ou não permitido volta ao padrão do `Cfg`.
-fn load_stake_base(path: &str, fallback: u64) -> u64 {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return fallback;
-    };
-    match serde_json::from_str::<serde_json::Value>(&raw) {
-        Ok(v) => match v.get("base_cents").and_then(|b| b.as_u64()) {
-            Some(base) if ALLOWED_BASES.contains(&base) => base,
-            _ => fallback,
-        },
-        Err(_) => fallback,
-    }
-}
-
-/// Persiste a ficha escolhida para o próximo boot.
-fn save_stake_base(path: &str, base_cents: u64) -> std::io::Result<()> {
-    if let Some(dir) = std::path::Path::new(path).parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // Preserva a ficha de números: a dashboard só muda a ficha de fora.
-    let number_base = load_number_base(path, 10);
-    std::fs::write(
-        path,
-        format!("{{\n  \"base_cents\": {base_cents},\n  \"number_base_cents\": {number_base}\n}}\n"),
-    )
-}
-
-/// Lê o lucro alvo da escada de números (`number_base_cents`); ausente ou inválido = fallback.
-fn load_number_base(path: &str, fallback: u64) -> u64 {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("number_base_cents").and_then(serde_json::Value::as_u64))
-        .filter(|b| ALLOWED_BASES.contains(b))
-        .unwrap_or(fallback)
-}
-
 /// Copia a config vigente: a ficha pode mudar em runtime, então nada guarda `Cfg` fixo.
 fn cfg_snapshot(shared: &Arc<Mutex<Cfg>>) -> Cfg {
     match shared.lock() {
@@ -536,6 +499,213 @@ fn reload_live_history(
     }
 }
 
+/// Resposta JSON padrão das rotas da FUI.
+fn send_json(stream: &mut std::net::TcpStream, status: &str, payload: &serde_json::Value) {
+    let body = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+    let out = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(out.as_bytes());
+}
+
+fn operacao_snapshot(shared: &Arc<Mutex<Operacao>>) -> Operacao {
+    match shared.lock() {
+        Ok(g) => g.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// Aplica uma configuração JÁ validada: motor (estratégias), ficha viva, FUI e disco.
+/// Falha de escrita não reverte: vale em memória e volta como aviso para a tela.
+fn apply_operacao(
+    next: Operacao,
+    operacao: &Arc<Mutex<Operacao>>,
+    tuning: &Arc<Mutex<MatcherTuning>>,
+    live_cfg: &Arc<Mutex<Cfg>>,
+    fui: &FuiController,
+) -> Option<String> {
+    match tuning.lock() {
+        Ok(mut g) => *g = next.effective_tuning(),
+        Err(poisoned) => *poisoned.into_inner() = next.effective_tuning(),
+    }
+    if let Ok(mut g) = live_cfg.lock() {
+        g.base_cents = next.fichas.por_fora_cents;
+        g.number_base_cents = next.fichas.numero_cents;
+    }
+    let _ = fui.set_base(next.fichas.por_fora_cents);
+    let warning = next.save(&operacao_path()).err().map(|err| {
+        eprintln!("[AJUSTES] aplicado em memória, não salvo: {err}");
+        format!("aplicado, mas não salvo em disco: {err}")
+    });
+    match operacao.lock() {
+        Ok(mut g) => *g = next,
+        Err(poisoned) => *poisoned.into_inner() = next,
+    }
+    warning
+}
+
+/// Monte Carlo da ficha nova com a banca de agora. `Ok((p_ruina, dd_p95))` ou o motivo da recusa.
+fn mc_gate(base: u64, live_cfg: &Arc<Mutex<Cfg>>, bankroll: &Arc<AtomicI64>) -> Result<(f64, u64), String> {
+    let mut candidate = cfg_snapshot(live_cfg);
+    let bank = bankroll.load(Ordering::Relaxed);
+    if bank <= 0 {
+        return Err(
+            "A banca da mesa ainda não foi lida (captura fora ou mesa fechada). O Monte Carlo precisa do saldo real: abra a mesa e tente de novo."
+                .to_string(),
+        );
+    }
+    let antes = candidate.base_cents;
+    candidate.base_cents = base;
+    let mc = run_monte_carlo(&McParams { initial_bankroll_cents: bank, cfg: candidate, ..McParams::default() });
+    if mc.p_ruin >= 0.05 {
+        return Err(format!(
+            "Monte Carlo reprovou a ficha de {base}¢ com banca de {bank}¢: P(ruína)={:.2}% (limite 5%)",
+            mc.p_ruin * 100.0
+        ));
+    }
+    println!(
+        "[STAKE] ficha {antes}¢ -> {base}¢ | P(ruína)={:.2}% | DD p95={}¢",
+        mc.p_ruin * 100.0,
+        mc.drawdown_p95_cents
+    );
+    Ok((mc.p_ruin, mc.drawdown_p95_cents))
+}
+
+/// Tudo que a aba Ajustes precisa numa chamada: config salva, catálogo de mesas e estratégias,
+/// custo do ciclo inteiro para CADA ficha permitida (a tela mostra antes de salvar) e proteções.
+fn ajustes_payload(op: &Operacao, bank_cents: i64, max_exposure_pct: f64) -> serde_json::Value {
+    use monster_core::money_guard::{BANK_EMPTY_CENTS, BANK_REARM_CENTS, FLOOR_ARM_CENTS, FLOOR_PCT};
+    let efetivo = op.effective_tuning();
+    let estrategias: Vec<serde_json::Value> = MATCHER_IDS
+        .iter()
+        .filter_map(|id| {
+            let (tipo, nome) = matcher_kind(id)?;
+            Some(serde_json::json!({
+                "id": id,
+                "nome": nome,
+                "tipo": tipo,
+                "desligada_pelo_operador": op.padroes.disabled.iter().any(|d| d == id),
+                "ativa": !efetivo.disabled.iter().any(|d| d == id),
+            }))
+        })
+        .collect();
+    let custos: serde_json::Map<String, serde_json::Value> = ALLOWED_BASES
+        .iter()
+        .map(|b| {
+            let ciclos: Vec<serde_json::Value> = monster_core::operacao::custos(*b)
+                .into_iter()
+                .map(|c| {
+                    let alcance = monster_core::operacao::alcance(&c, bank_cents, max_exposure_pct);
+                    let mut v = serde_json::json!(c);
+                    v["alcance"] = serde_json::json!(alcance);
+                    v
+                })
+                .collect();
+            (b.to_string(), serde_json::json!(ciclos))
+        })
+        .collect();
+    serde_json::json!({
+        "operacao": op,
+        "mesas": monster_core::operacao::MESAS,
+        "estrategias": estrategias,
+        "fichas_permitidas": ALLOWED_BASES,
+        "custos": custos,
+        "sequencias_padrao": MatcherTuning::default().sequences,
+        "banca_cents": bank_cents,
+        "max_exposure_pct": max_exposure_pct,
+        "protecao": {
+            "banca_zerada_cents": BANK_EMPTY_CENTS,
+            "rearma_cents": BANK_REARM_CENTS,
+            "piso_liga_cents": FLOOR_ARM_CENTS,
+            "piso_pct": FLOOR_PCT,
+            "stop_win": false,
+        },
+    })
+}
+
+/// Serve o build do Console (`ui/console/dist`) em `/console`. Lê do disco a cada pedido:
+/// trocar o painel não exige recompilar o core. Caminho com `..` é recusado.
+fn serve_console(stream: &mut std::net::TcpStream, first_line: &str) {
+    let path = first_line.split_whitespace().nth(1).unwrap_or("/console");
+    let path = path.split('?').next().unwrap_or(path);
+    let rel = path.trim_start_matches("/console").trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    if rel.split('/').any(|seg| seg == ".." || seg.contains('\\') || seg.contains(':')) {
+        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let dist = monster_root().join("ui/console/dist");
+    // Rota do SPA sem extensão (ex.: /console/ajustes) cai no index.html.
+    let file = if std::path::Path::new(rel).extension().is_some() { dist.join(rel) } else { dist.join("index.html") };
+    let ctype = match file.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "json" => "application/json",
+        "woff2" => "font/woff2",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    };
+    match std::fs::read(&file) {
+        Ok(bytes) => {
+            // Arquivos com hash no nome podem ficar em cache; o index.html nunca.
+            let cache = if rel.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-store" };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nCache-Control: {cache}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&bytes);
+        }
+        Err(_) => {
+            let msg = "Console ainda não foi compilado: rode `npm run build` em ui/console.";
+            let hdr = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                msg.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(msg.as_bytes());
+        }
+    }
+}
+
+/// Sonda de saúde em thread própria (5 s): sidecar, Chrome dedicado e último giro do banco.
+/// Nunca bloqueia o painel: a rota `/api/saude` só lê a última fotografia.
+fn spawn_saude_probe(pool: SqlitePool) -> Arc<Mutex<Saude>> {
+    use monster_core::saude::{classifica, http_get, parse_abas, parse_sidecar};
+    let shared = Arc::new(Mutex::new(Saude::default()));
+    let out = shared.clone();
+    thread::spawn(move || loop {
+        let t = Duration::from_millis(800);
+        let sidecar = http_get("127.0.0.1:8790", "/health", t).and_then(|b| parse_sidecar(&b));
+        let chrome = http_get("127.0.0.1:9222", "/json/list", t).and_then(|b| parse_abas(&b));
+        let ultimo_giro_ts = pool
+            .with_conn(|conn| {
+                conn.query_row("SELECT MAX(ts) FROM spins", [], |r| r.get::<_, Option<i64>>(0))
+            })
+            .ok()
+            .flatten();
+        let agora = now_unix_ms();
+        let foto = Saude {
+            medido_em: agora,
+            captura: classifica(sidecar.as_ref(), ultimo_giro_ts, agora),
+            sidecar,
+            chrome,
+            ultimo_giro_ts,
+        };
+        match out.lock() {
+            Ok(mut g) => *g = foto,
+            Err(poisoned) => *poisoned.into_inner() = foto,
+        }
+        thread::sleep(Duration::from_secs(5));
+    });
+    shared
+}
+
 /// Dependências do servidor HTTP da FUI, agrupadas: são oito e a ordem posicional
 /// não diz nada na chamada.
 struct FuiServerDeps {
@@ -546,7 +716,9 @@ struct FuiServerDeps {
     live_cfg: Arc<Mutex<Cfg>>,
     bankroll: Arc<AtomicI64>,
     tuning: Arc<Mutex<MatcherTuning>>,
-    tuning_path: String,
+    operacao: Arc<Mutex<Operacao>>,
+    saude: Arc<Mutex<Saude>>,
+    modo: &'static str,
 }
 
 fn spawn_fui_http_server(deps: FuiServerDeps) {
@@ -559,7 +731,9 @@ fn spawn_fui_http_server(deps: FuiServerDeps) {
             live_cfg,
             bankroll,
             tuning,
-            tuning_path,
+            operacao,
+            saude,
+            modo,
         } = deps;
         let boot_instant = std::time::Instant::now();
         let Ok(listener) = TcpListener::bind("127.0.0.1:8791") else {
@@ -673,68 +847,33 @@ fn spawn_fui_http_server(deps: FuiServerDeps) {
                 let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n");
             } else if first_line.starts_with("GET /api/tuning") {
                 let resp = serde_json::json!({
-                    "current": tuning_snapshot(&tuning),
+                    // O que o operador escolheu (sem a trava "só por fora", aplicada por cima).
+                    "current": operacao_snapshot(&operacao).padroes,
                     "defaults": MatcherTuning::default(),
                     // Allowlist do interruptor: o Telegram e a dashboard editam
                     // pelos mesmos ids, então o nome mora só no strategy-native.
                     "matchers": MATCHER_IDS,
                 });
-                let body = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
-                let out = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(out.as_bytes());
+                send_json(&mut stream, "200 OK", &resp);
             } else if first_line.starts_with("POST /api/tuning") {
                 let (status, payload) = match serde_json::from_str::<MatcherTuning>(&body) {
-                    Ok(next) => match next.validate() {
-                        Ok(()) => {
-                            let mut guard = match tuning.lock() {
-                                Ok(g) => g,
-                                Err(poisoned) => poisoned.into_inner(),
-                            };
-                            *guard = next.clone();
-                            drop(guard);
-                            let persisted = match save_sequence_tuning(&tuning_path, &next) {
-                                Ok(()) => serde_json::json!({"ok": true, "tuning": next}),
-                                Err(err) => {
-                                    eprintln!("[TUNING] falha ao persistir {tuning_path}: {err}");
-                                    serde_json::json!({
-                                        "ok": true,
-                                        "tuning": next,
-                                        "warning": format!("aplicado em memória, não salvo: {err}")
-                                    })
-                                }
-                            };
-                            println!(
-                                "[TUNING] aplicado | coluna {}..={} | dúzia {}..={} | cor {}..={} | alto/baixo {}..={} | par/ímpar {}..={} | desligados={:?}",
-                                next.sequences.coluna.min, next.sequences.coluna.max,
-                                next.sequences.duzia.min, next.sequences.duzia.max,
-                                next.sequences.cor.min, next.sequences.cor.max,
-                                next.sequences.alto_baixo.min, next.sequences.alto_baixo.max,
-                                next.sequences.par_impar.min, next.sequences.par_impar.max,
-                                next.disabled
-                            );
-                            ("200 OK", persisted)
+                    Ok(padroes) => {
+                        let mut next = operacao_snapshot(&operacao);
+                        next.padroes = padroes;
+                        match next.validate() {
+                            Ok(()) => {
+                                let warning = apply_operacao(next.clone(), &operacao, &tuning, &live_cfg, &fui);
+                                ("200 OK", serde_json::json!({"ok": true, "tuning": next.padroes, "warning": warning}))
+                            }
+                            Err(err) => ("400 Bad Request", serde_json::json!({"ok": false, "error": err})),
                         }
-                        Err(err) => (
-                            "400 Bad Request",
-                            serde_json::json!({"ok": false, "error": err}),
-                        ),
-                    },
+                    }
                     Err(err) => (
                         "400 Bad Request",
                         serde_json::json!({"ok": false, "error": format!("JSON inválido: {err}")}),
                     ),
                 };
-                let json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-                let out = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    json.len(),
-                    json
-                );
-                let _ = stream.write_all(out.as_bytes());
+                send_json(&mut stream, status, &payload);
             } else if first_line.starts_with("GET /api/base") {
                 let cfg = cfg_snapshot(&live_cfg);
                 let payload = serde_json::json!({
@@ -744,67 +883,33 @@ fn spawn_fui_http_server(deps: FuiServerDeps) {
                     "bank_cents": bankroll.load(Ordering::Relaxed),
                     "ladder": ladder_rows(cfg.base_cents, cfg.max_steps),
                 });
-                let body = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-                let out = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(out.as_bytes());
+                send_json(&mut stream, "200 OK", &payload);
             } else if first_line.starts_with("POST /api/base") {
                 let pedido = serde_json::from_str::<serde_json::Value>(&body)
                     .ok()
                     .and_then(|v| v.get("base_cents").and_then(|b| b.as_u64()));
                 let (status, payload) = match pedido {
                     Some(base) if ALLOWED_BASES.contains(&base) => {
-                        let current = cfg_snapshot(&live_cfg);
-                        let bank = bankroll.load(Ordering::Relaxed).max(1);
-                        let mut candidate = current.clone();
-                        candidate.base_cents = base;
-                        // §13: ficha nova só entra depois do Monte Carlo com a banca de agora.
-                        let mc = run_monte_carlo(&McParams {
-                            initial_bankroll_cents: bank,
-                            cfg: candidate,
-                            ..McParams::default()
-                        });
-                        if mc.p_ruin >= 0.05 {
-                            (
-                                "409 Conflict",
-                                serde_json::json!({
-                                    "ok": false,
-                                    "p_ruin": mc.p_ruin,
-                                    "error": format!(
-                                        "Monte Carlo reprovou {}¢ com banca de {}¢: P(ruína)={:.2}% (limite 5%)",
-                                        base, bank, mc.p_ruin * 100.0
-                                    ),
-                                }),
-                            )
-                        } else {
-                            if let Ok(mut g) = live_cfg.lock() {
-                                g.base_cents = base;
+                        let mut next = operacao_snapshot(&operacao);
+                        next.fichas.por_fora_cents = base;
+                        match mc_gate(base, &live_cfg, &bankroll) {
+                            Err(err) => ("409 Conflict", serde_json::json!({"ok": false, "error": err})),
+                            Ok((p_ruin, dd)) => {
+                                let max_steps = cfg_snapshot(&live_cfg).max_steps;
+                                let warning = apply_operacao(next, &operacao, &tuning, &live_cfg, &fui);
+                                (
+                                    "200 OK",
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "base_cents": base,
+                                        "p_ruin": p_ruin,
+                                        "drawdown_p95_cents": dd,
+                                        "max_steps": max_steps,
+                                        "ladder": ladder_rows(base, max_steps),
+                                        "warning": warning,
+                                    }),
+                                )
                             }
-                            let _ = fui.set_base(base);
-                            if let Err(err) = save_stake_base(&stake_path(), base) {
-                                eprintln!("[STAKE] aplicada em memória, não salva: {err}");
-                            }
-                            println!(
-                                "[STAKE] ficha {}¢ -> {}¢ | P(ruína)={:.2}% | DD p95={}¢",
-                                current.base_cents,
-                                base,
-                                mc.p_ruin * 100.0,
-                                mc.drawdown_p95_cents
-                            );
-                            (
-                                "200 OK",
-                                serde_json::json!({
-                                    "ok": true,
-                                    "base_cents": base,
-                                    "p_ruin": mc.p_ruin,
-                                    "drawdown_p95_cents": mc.drawdown_p95_cents,
-                                    "max_steps": current.max_steps,
-                                    "ladder": ladder_rows(base, current.max_steps),
-                                }),
-                            )
                         }
                     }
                     _ => (
@@ -815,13 +920,68 @@ fn spawn_fui_http_server(deps: FuiServerDeps) {
                         }),
                     ),
                 };
-                let json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-                let out = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    json.len(),
-                    json
-                );
-                let _ = stream.write_all(out.as_bytes());
+                send_json(&mut stream, status, &payload);
+            } else if first_line.starts_with("GET /api/saude") {
+                let foto = saude.lock().map(|g| g.clone()).unwrap_or_default();
+                let payload = serde_json::json!({
+                    "core": {
+                        "modo": modo,
+                        "parado": kill_switch.is_tripped(),
+                        "uptime_sec": boot_instant.elapsed().as_secs(),
+                    },
+                    "saude": foto,
+                });
+                send_json(&mut stream, "200 OK", &payload);
+            } else if first_line.starts_with("GET /api/ajustes") {
+                let op = operacao_snapshot(&operacao);
+                // `?banca=8000`: banca de referência (centavos) para a tela simular antes de ter mesa.
+                let referencia = first_line
+                    .split("banca=")
+                    .nth(1)
+                    .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+                    .and_then(|d| d.parse::<i64>().ok());
+                let banca = referencia.unwrap_or_else(|| bankroll.load(Ordering::Relaxed));
+                let payload = ajustes_payload(&op, banca, cfg_snapshot(&live_cfg).max_exposure_pct);
+                send_json(&mut stream, "200 OK", &payload);
+            } else if first_line.starts_with("POST /api/ajustes") {
+                let (status, payload) = match serde_json::from_str::<Operacao>(&body) {
+                    Err(err) => (
+                        "400 Bad Request",
+                        serde_json::json!({"ok": false, "error": format!("JSON inválido: {err}")}),
+                    ),
+                    Ok(next) => match next.validate() {
+                        Err(err) => ("400 Bad Request", serde_json::json!({"ok": false, "error": err})),
+                        Ok(()) => {
+                            let antes = operacao_snapshot(&operacao);
+                            // Ficha nova só entra depois do Monte Carlo com a banca de agora (§13).
+                            let gate = if next.fichas.por_fora_cents == antes.fichas.por_fora_cents {
+                                Ok(None)
+                            } else {
+                                mc_gate(next.fichas.por_fora_cents, &live_cfg, &bankroll).map(Some)
+                            };
+                            match gate {
+                                Err(err) => ("409 Conflict", serde_json::json!({"ok": false, "error": err})),
+                                Ok(mc) => {
+                                    println!(
+                                        "[AJUSTES] salvo pela aba Ajustes | ficha {}¢ | só por fora={} | desligadas={:?}",
+                                        next.fichas.por_fora_cents, next.apenas_por_fora, next.padroes.disabled
+                                    );
+                                    let warning = apply_operacao(next.clone(), &operacao, &tuning, &live_cfg, &fui);
+                                    let mut out = ajustes_payload(
+                                        &next,
+                                        bankroll.load(Ordering::Relaxed),
+                                        cfg_snapshot(&live_cfg).max_exposure_pct,
+                                    );
+                                    out["ok"] = serde_json::json!(true);
+                                    out["warning"] = serde_json::json!(warning);
+                                    out["p_ruin"] = serde_json::json!(mc.map(|m: (f64, u64)| m.0));
+                                    ("200 OK", out)
+                                }
+                            }
+                        }
+                    },
+                };
+                send_json(&mut stream, status, &payload);
             } else if first_line.starts_with("POST /api/kill") {
                 kill_switch.trip();
                 let _ = fui.kill();
@@ -835,6 +995,8 @@ fn spawn_fui_http_server(deps: FuiServerDeps) {
                 kill_switch.reset();
                 let _ = fui.resume();
                 let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}");
+            } else if first_line.starts_with("GET /console") {
+                serve_console(&mut stream, first_line);
             } else {
                 let disk_html = std::fs::read(project_path("ui/live.html"))
                     .unwrap_or_else(|_| LIVE_FUI_HTML.as_bytes().to_vec());
@@ -921,9 +1083,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         i += 1;
     }
 
-    // Ficha salva pela dashboard vence o padrão do binário; o MC abaixo já roda com ela.
-    cfg.base_cents = load_stake_base(&stake_path(), cfg.base_cents);
-    cfg.number_base_cents = load_number_base(&stake_path(), cfg.number_base_cents);
+    // Ficha salva na aba Ajustes vence o padrão do binário; o MC abaixo já roda com ela.
+    let operacao = load_operacao();
+    cfg.base_cents = operacao.fichas.por_fora_cents;
+    cfg.number_base_cents = operacao.fichas.numero_cents;
     println!(
         "[STAKE] ficha de fora: {}¢ por cobertura · números: lucro alvo {}¢/ciclo, máx {} casas",
         cfg.base_cents,
@@ -968,7 +1131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if lab_only {
         let pool = init_pool(&db_uri)?;
-        let tuning = Arc::new(Mutex::new(load_sequence_tuning(&tuning_path())));
+        let tuning = Arc::new(Mutex::new(operacao.effective_tuning()));
         let matchers = matchers_now(&tuning);
         let (raw, spins) = monster_core::lab::load_clean_spins(&pool)?;
         let r = monster_core::lab::run_lab(raw, &spins, &monster_core::lab::default_hypotheses(&matchers));
@@ -998,7 +1161,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mode, boot.orphans_swept, boot.singleton_lock_removed
     );
 
-    let tuning = Arc::new(Mutex::new(load_sequence_tuning(&tuning_path())));
+    let tuning = Arc::new(Mutex::new(operacao.effective_tuning()));
+    let operacao = Arc::new(Mutex::new(operacao));
     let matchers = matchers_now(&tuning);
     let boot_tuning = tuning_snapshot(&tuning);
     println!(
@@ -1179,7 +1343,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         live_cfg: live_cfg.clone(),
         bankroll: shared_bankroll_cents.clone(),
         tuning: tuning.clone(),
-        tuning_path: tuning_path(),
+        operacao: operacao.clone(),
+        saude: spawn_saude_probe(pool.clone()),
+        modo: if matches!(mode, ExecutionMode::Live) { "live" } else { "dry-run" },
     });
 
     let mut spins_since_blow = cfg.cooldown_spins;
@@ -1209,6 +1375,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pending_trigger_ts: i64 = 0;
     // Coberturas da última entrada: o gale obrigatório repete exatamente a mesma aposta.
     let mut last_entry_cover: Option<(String, Vec<monster_strategy_native::Cover>)> = None;
+    // Gale que não entrou na mesa: repete o mesmo degrau no giro seguinte.
+    let mut gale_retry: Option<String> = None;
     let mut last_entry_round = String::new();
     let mut last_entry_at_ms: i64 = 0;
 
@@ -1230,6 +1398,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     while let Ok(ev) = rx.recv() {
         let now_ms = now_unix_ms();
+        let spin_received_at = std::time::Instant::now();
         let src = match ev.source {
             CaptureSource::Ws => SpinSource::Ws,
             CaptureSource::Mo => SpinSource::Mo,
@@ -1417,6 +1586,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // bloqueada, kill switch) é abandonada: padrão novo sempre começa no degrau 1.
         // Sem isso, em 13/11 a perda de um padrão de 10 giros antes entrou como "4º gale"
         // (R$ 22,20) no primeiro giro de um padrão novo.
+        if !already_recorded && gale_alive.is_none() {
+            gale_alive = gale_retry.take();
+        }
         if !already_recorded {
             for sid in stale_ladders(&ladder_steps, gale_alive.as_deref()) {
                 // Gale interrompido = ciclo encerrado sem acerto.
@@ -1622,6 +1794,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     w.begin_entry();
                 }
             }
+            live_actuator.set_round_deadline(Some(
+                spin_received_at + std::time::Duration::from_millis(monster_core::executor::CLICK_CUTOFF_AFTER_SPIN_MS),
+            ));
             match place(&pool, actuator, &plan, &cal, &kill_switch, now_ms) {
                 Ok(fills) => {
                     last_entry_at_ms = now_ms;
@@ -1672,6 +1847,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Err(err) => {
                     if let Ok(mut w) = balance_watch.lock() {
                         w.cancel_entry();
+                    }
+                    // Gale que não entrou na mesa (mesa recusou tudo): a escada não é abandonada,
+                    // tenta de novo no próximo giro no MESMO degrau.
+                    if matches!(err, monster_core::ExecError::PreviewMismatch { preview: 0, .. })
+                        && plan.ladder_step > 1
+                    {
+                        println!("[GALE] {} não entrou na mesa — repete o degrau {} no próximo giro", plan.strategy_id, plan.ladder_step);
+                        gale_retry = Some(plan.strategy_id.clone());
                     }
                     eprintln!("[EXECUTOR-ABORT] {err}");
                 }
