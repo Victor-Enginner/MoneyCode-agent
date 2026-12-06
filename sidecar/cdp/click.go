@@ -155,15 +155,21 @@ func (c *Client) RequestTargetCoords(sid string, target string, fallbackX, fallb
 
     let best = null;
     for (const g of groups) {
+      let labelH = 0;
+      for (const it of g.items) labelH = Math.max(labelH, it.h);
+      // Mesmo rótulo repetido (<g> e <text>) tem o mesmo Y; fileiras vizinhas ficam a >= 0,9 rótulo.
+      // A tolerância acompanha o tamanho do rótulo: os 12 px fixos fundiam fileiras na mesa mínima
+      // (noite de 06/12, fileiras a ~12 px) e toda entrada de coluna/zero abortava.
+      const tol = Math.max(2, labelH * 0.35);
       const ys = [];
       for (const it of g.items) {
-        if (!ys.some(y => near(y, it.y) <= 12)) ys.push(it.y);
+        if (!ys.some(y => near(y, it.y) <= tol)) ys.push(it.y);
       }
       if (ys.length < 3) continue;
       ys.sort((a, b) => b - a); // Y maior = coluna 1 (base); Y menor = coluna 3 (topo)
       const rows = [];
       for (const y of ys.slice(0, 3)) {
-        const it = g.items.find(i => near(i.y, y) <= 12);
+        const it = g.items.find(i => near(i.y, y) <= tol);
         if (!it) { rows.length = 0; break; }
         rows.push({ x: it.x, y: it.y });
       }
@@ -174,9 +180,7 @@ func (c *Client) RequestTargetCoords(sid string, target string, fallbackX, fallb
       // o pano era descartado e toda entrada de coluna abortava. A forma vale em qualquer tamanho.
       const d1 = rows[0].y - rows[1].y;
       const d2 = rows[1].y - rows[2].y;
-      let labelH = 0;
-      for (const it of g.items) labelH = Math.max(labelH, it.h);
-      if (gap < 24 || d1 < 12 || d2 < 12) continue; // amontoadas
+      if (d1 < 6 || d2 < 6) continue; // amontoadas
       if (Math.abs(d1 - d2) > Math.max(d1, d2) * 0.25) continue; // fora de grade
       if (Math.min(d1, d2) < labelH * 0.9) continue; // rótulos sobrepostos não são fileiras
       if (!best || gap > best.gap) best = { x: g.x, rows: rows, gap: gap };
@@ -188,7 +192,7 @@ func (c *Client) RequestTargetCoords(sid string, target string, fallbackX, fallb
   const cloth = (() => {
     if (!colAnchor) return null;
     const rowGap = colAnchor.gap / 2;
-    if (!(rowGap > 10)) return null;
+    if (!(rowGap > 5)) return null;
     const right = colAnchor.x - rowGap * 0.35;
     const top = colAnchor.rows[2].y - rowGap * 0.55;
     const lastRowY = colAnchor.rows[0].y;

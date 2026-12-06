@@ -117,6 +117,26 @@ const cases = [
     console.log((ok ? 'ok   ' : 'FAIL ') + 'rótulos fora de grade ' + JSON.stringify(ys) + ' -> found=' + got.found + ' (esperado found=false)');
   }
 
+  // Mesa mínima (noite de 06/12: iframe ~500x300, fichas em y=241, dúzias em y=220). As fileiras
+  // 2to1 ficam a ~12 px uma da outra; a tolerância fixa de 12 px fundia duas fileiras numa só e
+  // TODA entrada de coluna e de zero abortava (99 abortos em 10 h). A tolerância agora é do rótulo.
+  const mini = [];
+  const miniRows = { 1: 220, 2: 208, 3: 196 };
+  for (const [col, y] of Object.entries(miniRows)) {
+    mini.push({ t: '2to1', x: 310, y, w: 6, h: 10.6 });
+    for (let k = 0; k < 12; k++) {
+      const n = 3 * k + Number(col);
+      mini.push({ t: String(n), x: 300 - (11 - k) * 18, y, w: 7, h: 8 });
+    }
+  }
+  mini.push({ t: '0', x: 84, y: 208, w: 5, h: 8 });
+  for (const [target, x, y] of [['col:1', 310, 220], ['col:2', 310, 208], ['col:3', 310, 196], ['straight:0', 84, 208], ['straight:17', 192, 208]]) {
+    const got = await resolveWith(mini, target);
+    const ok = got.found && got.x === x && got.y === y;
+    if (!ok) failures++;
+    console.log((ok ? 'ok   ' : 'FAIL ') + 'mesa mínima ' + target.padEnd(11) + ' -> found=' + got.found + ' x=' + got.x + ' y=' + got.y + ' how=' + got.how + ' (esperado ' + x + ',' + y + ')');
+  }
+
   console.log(failures === 0 ? '\nRESOLVER_SPEC_OK' : '\nRESOLVER_SPEC_FAILED: ' + failures);
   process.exit(failures === 0 ? 0 : 1);
 })();
