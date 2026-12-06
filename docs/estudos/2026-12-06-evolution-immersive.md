@@ -71,3 +71,16 @@ O jogo roda num **contexto de execução que não é o padrão do frame**: `Runt
 4. **Próximo passo:**
    - adaptador de **leitura** no sidecar (número, estado, saldo, bilhete), com 200 giros sem erro;
    - depois, cliques em **dry-run** (resolver o alvo e conferir o bilhete sem confirmar).
+
+## 6. Incidente: a Immersive aberta contaminou a Brasileira (06/12, 05:2x–05:51)
+
+1. **O que aconteceu:** o auto-attach da captura injeta o observer em toda aba e iframe.
+   - Com a Immersive aberta, a fita e o saldo dela entraram como se fossem da Brasileira. Os `spin_id` tinham dois contadores intercalados.
+   - O alvo dos cliques passou a apontar às vezes para a aba da Immersive.
+2. **Efeito:**
+   - Padrões leram números das duas mesas misturados.
+   - Os cliques abortaram por alvo não resolvido. Nenhuma ficha entrou fora do bilhete esperado; o saldo ficou intacto.
+3. **Correção:** o observer não se instala em frames da Evolution (`inject.js`, spec em `sidecar/cdp/inject_spec`). A Immersive fechada às 05:51 até a correção subir.
+4. **Portão da Fase 0:** o teste de 30 min deu "NÃO PASSOU" (as duas ao vivo 43/60). O motivo é o fechamento proposital da Immersive às 05:51, não uma queda da mesa: até ali, as duas estavam ao vivo em todas as checagens.
+   - **Refazer** com a correção no ar.
+5. **Regra para a Fase 2:** o adaptador da Evolution precisa de sessão CDP e caminho de dados próprios, com o id da mesa em todo evento. Nada de inferir a mesa pelo último payload.
