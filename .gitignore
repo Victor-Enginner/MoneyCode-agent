@@ -25,6 +25,7 @@ config/operacao.json
 config/operacao.json.tmp
 /ui/console/node_modules/
 /ui/console/dist/
+/ui/console/*.tsbuildinfo
 config/paths.ps1
 /chrome-profile/
 *.lnk
