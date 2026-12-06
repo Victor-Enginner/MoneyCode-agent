@@ -323,7 +323,7 @@ mod tests {
     /// Ao vivo o pano engoliu a terceira ficha de um lote de 3 (`lido=20 esperado=30`).
     /// A segunda passada repõe SÓ a diferença e a entrada fecha correta.
     #[test]
-    fn ficha_engolida_pela_animacao_e_reposta_na_mesma_cobertura() {
+    fn ficha_engolida_pela_animacao_fica_registrada_sem_undo() {
         let pool = init_pool(":memory:").expect("init in-memory sqlite");
         let actuator = DryRunActuator::new();
         actuator.set_swallow_chips(1);
@@ -342,16 +342,18 @@ mod tests {
             chips_per_cover: vec![(10, 3)],
         };
 
+        // Sem reclique (17/11): ficha engolida fica registrada como falta; nada é desfeito.
         let fills = place(&pool, &actuator, &plan, &cal, &kill_switch, 1_730_000_030_000)
-            .expect("ficha engolida deve ser reposta, nao abortada");
-        assert_eq!(fills.preview_cents, 30);
-        assert_eq!(actuator.cleared_count(), 0, "nao houve divergencia, nada a limpar");
+            .expect("segue com o que pegou");
+        assert!(fills.preview_cents < 30, "falta registrada");
+        assert_eq!(actuator.cleared_count(), 0, "nenhum UNDO");
+        assert_eq!(actuator.confirmed_count(), 1, "sem reclique");
     }
 
     /// A reposicao e uma so: se ela tambem perder fichas, o total segue errado e o certo e
     /// abortar (clear + abort), nunca ficar insistindo — insistir cegamente vira aposta dupla.
     #[test]
-    fn ficha_do_bot_faltando_segue_sem_desfazer() {
+    fn mesa_recusou_tudo_a_entrada_nao_conta_como_feita() {
         let pool = init_pool(":memory:").expect("init in-memory sqlite");
         let actuator = DryRunActuator::new();
         // 3 do lote + 1 da reposicao engolidas: sobram 20 de 30 esperados.
@@ -373,11 +375,12 @@ mod tests {
 
         // ADR 0007: o bot nunca tira ficha. Faltou ficha dele: segue com o que entrou, registra
         // `partial_entry`, e a conferência de extrato mostra o valor real.
-        let fills = place(&pool, &actuator, &plan, &cal, &kill_switch, 1_730_000_040_000)
-            .expect("segue com o que entrou");
-        assert!(fills.preview_cents < 30, "faltou ficha do bot e isso fica registrado");
+        // Todas as fichas engolidas (bilhete 0, saldo intacto): a mesa recusou os cliques e a
+        // entrada NÃO conta como feita (17/11: o bot registrava entrada fantasma). Sem UNDO.
+        let res = place(&pool, &actuator, &plan, &cal, &kill_switch, 1_730_000_040_000);
+        assert!(matches!(res, Err(ExecError::PreviewMismatch { preview: 0, .. })), "{res:?}");
         assert_eq!(actuator.cleared_count(), 0, "nenhum UNDO");
-        assert_eq!(actuator.confirmed_count(), 1, "a entrada segue com o que entrou");
+        assert_eq!(actuator.confirmed_count(), 0, "nada confirmado");
     }
 
     #[test]

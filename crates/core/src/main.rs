@@ -1209,6 +1209,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pending_trigger_ts: i64 = 0;
     // Coberturas da última entrada: o gale obrigatório repete exatamente a mesma aposta.
     let mut last_entry_cover: Option<(String, Vec<monster_strategy_native::Cover>)> = None;
+    // Gale que não entrou na mesa: repete o mesmo degrau no giro seguinte.
+    let mut gale_retry: Option<String> = None;
     let mut last_entry_round = String::new();
     let mut last_entry_at_ms: i64 = 0;
 
@@ -1230,6 +1232,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     while let Ok(ev) = rx.recv() {
         let now_ms = now_unix_ms();
+        let spin_received_at = std::time::Instant::now();
         let src = match ev.source {
             CaptureSource::Ws => SpinSource::Ws,
             CaptureSource::Mo => SpinSource::Mo,
@@ -1417,6 +1420,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // bloqueada, kill switch) é abandonada: padrão novo sempre começa no degrau 1.
         // Sem isso, em 13/11 a perda de um padrão de 10 giros antes entrou como "4º gale"
         // (R$ 22,20) no primeiro giro de um padrão novo.
+        if !already_recorded && gale_alive.is_none() {
+            gale_alive = gale_retry.take();
+        }
         if !already_recorded {
             for sid in stale_ladders(&ladder_steps, gale_alive.as_deref()) {
                 // Gale interrompido = ciclo encerrado sem acerto.
@@ -1622,6 +1628,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     w.begin_entry();
                 }
             }
+            live_actuator.set_round_deadline(Some(
+                spin_received_at + std::time::Duration::from_millis(monster_core::executor::CLICK_CUTOFF_AFTER_SPIN_MS),
+            ));
             match place(&pool, actuator, &plan, &cal, &kill_switch, now_ms) {
                 Ok(fills) => {
                     last_entry_at_ms = now_ms;
@@ -1672,6 +1681,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Err(err) => {
                     if let Ok(mut w) = balance_watch.lock() {
                         w.cancel_entry();
+                    }
+                    // Gale que não entrou na mesa (mesa recusou tudo): a escada não é abandonada,
+                    // tenta de novo no próximo giro no MESMO degrau.
+                    if matches!(err, monster_core::ExecError::PreviewMismatch { preview: 0, .. })
+                        && plan.ladder_step > 1
+                    {
+                        println!("[GALE] {} não entrou na mesa — repete o degrau {} no próximo giro", plan.strategy_id, plan.ladder_step);
+                        gale_retry = Some(plan.strategy_id.clone());
                     }
                     eprintln!("[EXECUTOR-ABORT] {err}");
                 }
