@@ -132,7 +132,10 @@
         const val = parseInt(txt, 10);
         if (val < 0 || val > 36) continue;
         const r = el.getBoundingClientRect();
-        if (r.width < 4 || r.height < 4) continue;
+        // Dentro da fita, um dígito único tem < 4 px na mesa pequena: o mínimo fixo furava a fita
+        // (06/12: 9, 3, 8, 2 sumiam e ~45% dos giros se perdiam). Só a varredura do body exige 4 px.
+        const minPx = requireBottomRight ? 4 : 0.5;
+        if (r.width < minPx || r.height < minPx) continue;
         const cx = r.left + r.width / 2;
         const cy = r.top + r.height / 2;
         if (requireBottomRight) {
