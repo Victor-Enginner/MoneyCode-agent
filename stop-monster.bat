@@ -10,5 +10,6 @@ echo stop> logs\monster-stop.flag
 taskkill /IM monster-core.exe /F >nul 2>&1
 taskkill /IM monster-capture.exe /F >nul 2>&1
 taskkill /IM monster-telegram.exe /F >nul 2>&1
+taskkill /IM monster-espelho.exe /F >nul 2>&1
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\close-chrome.ps1"
 echo [MONSTER] parado. Para voltar: atalho MONSTER LIVE

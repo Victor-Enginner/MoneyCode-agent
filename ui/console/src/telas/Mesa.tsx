@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Tela Mesa: timeline, mapa de calor, escada viva e rastro de decisão por giro (por que entrou ou não).
+// Tela Mesa: timeline, mesas ao vivo, mapa de calor, escada viva e rastro de decisão por giro (por que entrou ou não).
 import { useState } from 'react';
 import type { Tick } from '../api';
 import { brl, corNumero, DASH, hora } from '../fmt';
 import { Bola, Painel, Vazio } from '../ui';
+import EspelhoMesas from './EspelhoMesas';
 
 const ABAS = ['Decisões', 'Fichas', 'Órfãos', 'Erros'] as const;
 
@@ -25,7 +26,7 @@ export default function Mesa(props: { tick: Tick | null }) {
   const decisoes = (t?.decisions ?? []).filter((d) => !soEntradas || d.decision !== 'skipped');
 
   return (
-    <div className="grid gap-4 xl:grid-cols-[380px_1fr]">
+    <div className="grid gap-4 xl:grid-cols-[440px_1fr]">
       <div className="grid content-start gap-4">
         <Painel titulo="Timeline da sessão" extra={<span className="text-[10px] text-muted">● amarelo = disparou padrão</span>}>
           <div className="grid grid-cols-10 gap-1.5">
@@ -35,6 +36,8 @@ export default function Mesa(props: { tick: Tick | null }) {
           </div>
           {(t?.spins.length ?? 0) === 0 && <Vazio>Nenhum giro nesta sessão.</Vazio>}
         </Painel>
+
+        <EspelhoMesas />
 
         <Painel titulo={`Mapa de calor · ${heat?.spins ?? DASH} giros`}>
           {heat ? (

@@ -80,7 +80,7 @@ while ((Test-Path "$LogsDir\watchdog.lock") -and (Get-Date) -lt $deadline) {
     if (-not ($wpid -and (Get-Process -Id $wpid -ErrorAction SilentlyContinue))) { break }
     Start-Sleep -Milliseconds 500
 }
-Get-Process monster-core, monster-capture -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process monster-core, monster-capture, monster-espelho -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 # Captura do iniciador antigo ("go run ./cmd/capture" vira capture.exe no go-cache): fora do watchdog.
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
     Where-Object { ($_.Name -eq 'capture.exe' -and $_.ExecutablePath -like "$GoCacheDir*") -or
@@ -101,6 +101,8 @@ Push-Location "$RootDir\sidecar"
 go build -o "$CargoTarget\monster-capture.exe" ./cmd/capture
 $goExit = $LASTEXITCODE
 if ($goExit -eq 0) { go build -o "$CargoTarget\monster-telegram.exe" ./telegram; $goExit = $LASTEXITCODE }
+# Espelho das mesas (so leitura) para o Console. Falha aqui nao impede o bot de subir.
+if ($goExit -eq 0) { go build -o "$CargoTarget\monster-espelho.exe" ./cmd/espelho; if ($LASTEXITCODE -ne 0) { Write-Host "[MONSTER] espelho das mesas nao compilou - Console fica sem imagem" -ForegroundColor Yellow } }
 Pop-Location
 if ($goExit -ne 0) { Fail "go build da captura falhou (veja as mensagens acima)" }
 $ErrorActionPreference = "Stop"
@@ -146,6 +148,10 @@ if ($task) {
         "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$RootDir\scripts\monster-watch.ps1`""
     ) | Out-Null
 }
+# Espelho das mesas: o watchdog novo cuida dele; se o watchdog em execucao for anterior, sobe aqui.
+if ((Test-Path "$CargoTarget\monster-espelho.exe") -and -not (Get-Process monster-espelho -ErrorAction SilentlyContinue)) {
+    Start-Process -FilePath (Join-Path $RootDir "scripts\espelho-once.cmd") -WorkingDirectory $RootDir -WindowStyle Hidden | Out-Null
+}
 if ($Live) { Write-Host "[MONSTER] ATENCAO: -Live ativo, o executor VAI APOSTAR DINHEIRO REAL." -ForegroundColor Red }
 
 # 5. Espera o core responder (o watchdog leva alguns segundos para subir captura -> core).
@@ -179,7 +185,7 @@ try {
         $stopped = $true
         Write-Host "[MONSTER] Parando sem cortar aposta em andamento..." -ForegroundColor Yellow
         Stop-MonsterSafely "ctrl-c"
-        Get-Process monster-core, monster-capture, monster-telegram -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-Process monster-core, monster-capture, monster-telegram, monster-espelho -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         & (Join-Path $RootDir "scripts\close-chrome.ps1")
         Write-Host ""
         Write-Host "[MONSTER] Parado por Ctrl+C. Para voltar: atalho MONSTER LIVE." -ForegroundColor Yellow

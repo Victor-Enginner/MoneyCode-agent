@@ -219,6 +219,14 @@ while ($true) {
         Start-Component 'telegram-once.cmd' ''
     } elseif (Get-Process monster-telegram -ErrorAction SilentlyContinue) { Healthy 'telegram' }
 
+    # Espelho das mesas (so leitura, Console). Nao bloqueia nada: sem ele o Console mostra o motivo.
+    $espOn = Test-Path (Join-Path $root 'target\monster-espelho.exe')
+    if ($espOn -and -not (Get-Process monster-espelho -ErrorAction SilentlyContinue) -and (Can-Try 'espelho')) {
+        $s = Failed 'espelho'
+        Write-Log "espelho das mesas fora do ar - reiniciando (proxima tentativa em ${s}s)"
+        Start-Component 'espelho-once.cmd' ''
+    } elseif (Get-Process monster-espelho -ErrorAction SilentlyContinue) { Healthy 'espelho' }
+
     $loop++
     if ($loop % 60 -eq 0) {
         $age = Get-LastSpinAgeMin
