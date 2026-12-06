@@ -39,5 +39,54 @@ for (const [href, esperado] of casos) {
   if (!ok) falhas++;
   console.log((ok ? 'ok   ' : 'FAIL ') + 'instala=' + got + ' (esperado ' + esperado + ') ' + href.slice(0, 70));
 }
+
+// Fita que salta mais de 6 giros: o observer ressincroniza e volta a ver o giro seguinte.
+// Antes ele congelava na fita velha e nunca mais emitia giro (06/12, 05:55).
+function simulaFita() {
+  const emitidos = [];
+  let tick = null;
+  let fita = [];
+  const folhas = () => fita.map((n, i) => ({
+    children: [], textContent: String(n),
+    getBoundingClientRect: () => ({ left: 100 + i * 20, top: 500, width: 16, height: 16 }),
+  }));
+  const host = { querySelectorAll: () => folhas() };
+  const window = { WebSocket: function () {}, innerWidth: 900, innerHeight: 600, __emit: (j) => emitidos.push(JSON.parse(j)) };
+  const ctx = {
+    window,
+    location: { href: 'https://p9801.rtxxx.xyz/livedistributed/x/js/entry.js?game=rol' },
+    document: {
+      body: { innerText: 'PLACE YOUR BETS', querySelectorAll: () => [] },
+      querySelectorAll: () => [],
+      querySelector: (sel) => (/history/.test(sel) ? host : null),
+      addEventListener() {},
+    },
+    MutationObserver: function () { return { observe() {}, disconnect() {} }; },
+    setInterval: (fn) => { tick = fn; return 1; }, setTimeout: () => 0, clearInterval() {}, clearTimeout() {},
+    btoa: (x) => x, console,
+  };
+  window.location = ctx.location;
+  window.document = ctx.document;
+  vm.runInNewContext(src, ctx);
+  return (nova) => { fita = nova; emitidos.length = 0; tick(); return emitidos.filter((e) => e.t === 'spin').map((e) => e.n); };
+}
+{
+  const passo = simulaFita();
+  const A = [11, 12, 26, 15, 18, 12, 19, 0, 5, 19, 21, 32];
+  const B = [32, 26, 8, 3, 28, 18, 35, 24, 29, 11, 12, 26];
+  const etapas = [
+    ['base', A, []],
+    ['um giro novo', [7, ...A.slice(0, 11)], [7]],
+    ['salto de 9 giros', B, []],
+    ['giro depois do salto', [4, ...B.slice(0, 11)], [4]],
+  ];
+  for (const [nome, fitaAgora, esperado] of etapas) {
+    const got = passo(fitaAgora);
+    const ok = JSON.stringify(got) === JSON.stringify(esperado);
+    if (!ok) falhas++;
+    console.log((ok ? 'ok   ' : 'FAIL ') + nome.padEnd(22) + ' emitiu=' + JSON.stringify(got) + ' (esperado ' + JSON.stringify(esperado) + ')');
+  }
+}
+
 console.log(falhas === 0 ? '\nINJECT_SPEC_OK' : '\nINJECT_SPEC_FAILED: ' + falhas);
 process.exit(falhas === 0 ? 0 : 1);

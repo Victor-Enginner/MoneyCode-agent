@@ -172,6 +172,7 @@
   };
 
   // Calcula quantos giros novos (1..=6) entraram à esquerda de `curr` em relação a `prev`.
+  // 0 = fita igual; -1 = sem encaixe (ressincroniza sem emitir giro).
   const countPrependedSpins = (prev, curr) => {
     if (!Array.isArray(prev) || !Array.isArray(curr) || prev.length < 4 || curr.length < 4) {
       return 0;
@@ -201,7 +202,10 @@
       }
       if (match) return k;
     }
-    return 0;
+    // Sem encaixe em 1..=6: a fita andou mais do que dá para reconstruir (ou foi redesenhada).
+    // -1 = ressincronizar SEM emitir. Antes devolvia 0 e a referência nunca mudava: o observer
+    // congelava para sempre (06/12, 05:55: 9 giros na mesa e nenhum chegou ao core).
+    return -1;
   };
 
   let spinSeq = 0;
@@ -224,7 +228,11 @@
         window.__monster_last_nums = nums.slice();
       } else {
         const added = countPrependedSpins(window.__monster_last_nums, nums);
-        if (added > 0) {
+        if (added < 0) {
+          // Perde o(s) giro(s) do salto, mas volta a enxergar o próximo. Inventar giro é pior.
+          window.__monster_last_nums = nums.slice();
+          window.__monster_resyncs = (window.__monster_resyncs || 0) + 1;
+        } else if (added > 0) {
           window.__monster_last_nums = nums.slice();
           // Emite do mais antigo dentre os novos (added - 1) até o mais recente (0)
           for (let idx = added - 1; idx >= 0; idx--) {
