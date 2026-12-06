@@ -169,7 +169,16 @@ func (c *Client) RequestTargetCoords(sid string, target string, fallbackX, fallb
       }
       if (rows.length !== 3) continue;
       const gap = rows[0].y - rows[2].y;
-      if (gap <= 60) continue; // três linhas amontoadas não são o pano
+      // Pano de verdade = três fileiras IGUALMENTE espaçadas, cada uma mais alta que o rótulo.
+      // Antes era "gap > 60 px" fixo: com a janela pequena (06/12, viewport 883x442, gap 43)
+      // o pano era descartado e toda entrada de coluna abortava. A forma vale em qualquer tamanho.
+      const d1 = rows[0].y - rows[1].y;
+      const d2 = rows[1].y - rows[2].y;
+      let labelH = 0;
+      for (const it of g.items) labelH = Math.max(labelH, it.h);
+      if (gap < 24 || d1 < 12 || d2 < 12) continue; // amontoadas
+      if (Math.abs(d1 - d2) > Math.max(d1, d2) * 0.25) continue; // fora de grade
+      if (Math.min(d1, d2) < labelH * 0.9) continue; // rótulos sobrepostos não são fileiras
       if (!best || gap > best.gap) best = { x: g.x, rows: rows, gap: gap };
     }
     return best;

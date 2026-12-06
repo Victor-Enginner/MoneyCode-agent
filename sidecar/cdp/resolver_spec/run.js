@@ -78,6 +78,45 @@ const cases = [
   if (!okZero) failures++;
   console.log((okZero ? 'ok   ' : 'FAIL ') + 'straight:0 -> found=' + semZero.found + ' how=' + semZero.how + ' (esperado found=false)');
 
+  // Janela pequena (medido ao vivo em 06/12: viewport 883x442, rótulos 2to1 em y=315/337/358,
+  // altura 17). O limiar fixo de 60 px descartava o pano e TODA entrada de coluna abortava.
+  const resolveWith = async (els, target) => {
+    const emitted2 = [];
+    global.window = { innerWidth: 883, innerHeight: 442, __emit: (j) => emitted2.push(JSON.parse(j)) };
+    global.document = {
+      body: { innerText: 'PLACE YOUR BETS' },
+      querySelectorAll: () => els.map((it) => ({
+        textContent: it.t,
+        children: [],
+        getBoundingClientRect: () => ({
+          left: it.x - it.w / 2, top: it.y - it.h / 2, width: it.w, height: it.h,
+        }),
+      })),
+      querySelector: () => null,
+    };
+    const src = template.split('%s').join(JSON.stringify(target)).split('%d').join('0');
+    await new Function('return ' + src)();
+    return emitted2.filter((e) => e.t === 'click_resolved')[0];
+  };
+  const compacto = (ys) => [
+    { t: '2to1', x: 603, y: ys[0], w: 10, h: 17 },
+    { t: '2to1', x: 603, y: ys[1], w: 10, h: 17 },
+    { t: '2to1', x: 603, y: ys[2], w: 10, h: 17 },
+  ];
+  for (const [target, y] of [['col:1', 358], ['col:2', 337], ['col:3', 315]]) {
+    const got = await resolveWith(compacto([315, 337, 358]), target);
+    const ok = got.found && got.x === 603 && got.y === y && got.how === '2to1-anchor';
+    if (!ok) failures++;
+    console.log((ok ? 'ok   ' : 'FAIL ') + 'janela pequena ' + target + ' -> found=' + got.found + ' x=' + got.x + ' y=' + got.y + ' (esperado 603,' + y + ')');
+  }
+  // Três rótulos amontoados ou desiguais não são o pano: continua recusando.
+  for (const ys of [[315, 318, 358], [315, 322, 330]]) {
+    const got = await resolveWith(compacto(ys), 'col:1');
+    const ok = !got.found;
+    if (!ok) failures++;
+    console.log((ok ? 'ok   ' : 'FAIL ') + 'rótulos fora de grade ' + JSON.stringify(ys) + ' -> found=' + got.found + ' (esperado found=false)');
+  }
+
   console.log(failures === 0 ? '\nRESOLVER_SPEC_OK' : '\nRESOLVER_SPEC_FAILED: ' + failures);
   process.exit(failures === 0 ? 0 : 1);
 })();

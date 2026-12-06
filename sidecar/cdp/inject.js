@@ -3,6 +3,10 @@
 // Extrai a fita ordenada de 12 números (.roulette-history_line), Saldo real (Balance), Aposta na mesa (Bet),
 // Último Ganho (Last Win), Game Code real e status da janela (PLACE YOUR BETS vs WAIT FOR THE NEXT ROUND).
 (() => {
+  // Só a Playtech. O auto-attach injeta este script em TODA aba/iframe do Chrome, e a Immersive
+  // (Evolution) tem fita e saldo próprios: em 06/12 os números dela entraram na fita da Brasileira
+  // e o alvo dos cliques passou a apontar para a aba dela. A Evolution terá adaptador próprio.
+  if (/\/frontend\/evo\/|evolution|evo-games/i.test(String(location && location.href))) return;
   if (window.__monster_injected) return;
   window.__monster_injected = true;
 
