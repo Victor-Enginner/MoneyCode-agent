@@ -159,9 +159,9 @@ if (-not $ok) {
     Read-Host "Enter para fechar (o watchdog continua tentando em segundo plano)"
     exit 1
 }
-Write-Host "[MONSTER] Tudo no ar. Painel: http://127.0.0.1:8791" -ForegroundColor Green
+Write-Host "[MONSTER] Tudo no ar. Console: http://127.0.0.1:8791/console (painel antigo: http://127.0.0.1:8791)" -ForegroundColor Green
 Write-Host "[MONSTER] Fechar esta janela NAO para o MONSTER. Para parar: stop-monster.bat" -ForegroundColor Green
-Start-Process "http://127.0.0.1:8791"
+Start-Process "http://127.0.0.1:8791/console/"
 
 # 6. Mostra o log do core ao vivo (so leitura).
 Write-Host "[MONSTER] Ctrl+C aqui PARA o MONSTER (watchdog, core, captura). Fechar no X mantem rodando." -ForegroundColor Yellow

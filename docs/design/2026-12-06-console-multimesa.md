@@ -7,7 +7,7 @@ Data: 06/12/2026. Decisões do operador: **duas mesas ao mesmo tempo**, **painel
 | Mesa | Provedora | Fichas | Estado hoje |
 |---|---|---|---|
 | Roleta Brasileira | Playtech | 0,10 · 0,20 · 0,50 · 1 · 5 · 10 · 20 · 50 | Operando (MONSTER atual) |
-| Immersive Roulette | Evolution | 0,10 · 0,50 · 1 · 5 · 25 · 100 | Nada pronto: página, mensagens e fichas diferentes |
+| Immersive Roulette | Evolution | 0,10 · 0,50 · 1 · 5 · 25 · 100 | Nada pronto: página, mensagens e fichas diferentes. Página: `jogatudo.com/pt-BR/game/evolution-live.immersive-roulette` (iframe `…/frontend/evo/r2/`) |
 
 A Immersive **não tem ficha de 0,20**. Coluna a 0,20 vira 2 × 0,10, e a escada ×3 continua decomponível (0,60 = 0,50 + 0,10; 1,80 = 1 + 0,50 + 3 × 0,10).
 
