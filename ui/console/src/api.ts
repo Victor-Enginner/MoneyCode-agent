@@ -20,6 +20,8 @@ export interface Tick {
     remaining_window_ms: number | null;
     banner_detail: string | null;
     divergence_count: number;
+    /** O bot está clicando agora (rótulo da entrada); null = mãos livres na mesa. */
+    betting_now?: string | null;
   };
   spins: { spin_id: string; number: number; column: number; dozen: number; ts: number; source: string; triggered_matcher: boolean }[];
   ladder: {

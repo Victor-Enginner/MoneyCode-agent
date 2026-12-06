@@ -213,6 +213,11 @@ pub struct SessionDto {
     /// Estratégias em observação (sombra): simuladas, nunca apostadas.
     #[serde(default)]
     pub shadow: Vec<ShadowDto>,
+    /// O bot está clicando AGORA (ex.: `"COLUNA 2 + COLUNA 3 · R$ 0,40"`); `None` = mãos livres.
+    /// O seletor de ficha da mesa é um só: clique do operador no meio da sequência do bot
+    /// engole ou troca a ficha dele (06/12: bilhete 0 e 20 de 40 com `dom_found=true`).
+    #[serde(default)]
+    pub betting_now: Option<String>,
 }
 
 /// Placar de uma estratégia em observação (sem aposta real).
@@ -544,6 +549,7 @@ impl FuiController {
                     divergence_count: 0,
                     caution: None,
                     shadow: Vec::new(),
+                    betting_now: None,
                     state: GlobalState::Observando,
                     uptime_sec: None,
                     bankroll_cents: None,
@@ -632,6 +638,14 @@ impl FuiController {
                     GlobalState::Observando
                 };
             }
+        }
+    }
+
+    /// Marca que o bot está clicando agora (`Some(rótulo)`) ou terminou (`None`).
+    /// O Console mostra "BOT APOSTANDO — NÃO TOQUE NA MESA" enquanto houver rótulo.
+    pub fn set_betting_now(&self, label: Option<String>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.session.betting_now = label;
         }
     }
 
@@ -1042,6 +1056,21 @@ mod tests {
             assert_eq!(st.glyph(), expected_glyph);
             assert_eq!(st.requires_banner(), expected_banner);
         }
+    }
+
+    /// 06/12: o operador clicou junto e o bot perdeu fichas. O Console precisa ver, a cada
+    /// leitura, se o bot está no meio da sequência de cliques — e ver quando ele terminou.
+    #[test]
+    fn betting_now_aparece_e_some_com_a_sequencia_de_cliques() {
+        let ctrl = FuiController::default();
+        assert_eq!(ctrl.get_session().expect("sessão").betting_now, None);
+        ctrl.set_betting_now(Some("COLUNA 2 + COLUNA 3 · R$ 0,40".to_string()));
+        assert_eq!(
+            ctrl.get_session().expect("sessão").betting_now.as_deref(),
+            Some("COLUNA 2 + COLUNA 3 · R$ 0,40")
+        );
+        ctrl.set_betting_now(None);
+        assert_eq!(ctrl.get_session().expect("sessão").betting_now, None);
     }
 
     #[test]

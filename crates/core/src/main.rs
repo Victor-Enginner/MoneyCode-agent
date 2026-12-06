@@ -1809,7 +1809,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             live_actuator.set_round_deadline(Some(
                 spin_received_at + std::time::Duration::from_millis(monster_core::executor::CLICK_CUTOFF_AFTER_SPIN_MS),
             ));
-            match place(&pool, actuator, &plan, &cal, &kill_switch, now_ms) {
+            // Aviso "BOT APOSTANDO — NÃO TOQUE NA MESA" no Console durante toda a sequência de
+            // cliques: o seletor de ficha é um só e clique do operador no meio engole o do bot (06/12).
+            let rotulo_cliques = format!(
+                "{} · {}",
+                plan.covers.iter().map(|(c, _)| c.display_label()).collect::<Vec<_>>().join(" + "),
+                monster_ui::format_optional_cents(Some(plan.total_cents as i64))
+            );
+            fui.set_betting_now(Some(rotulo_cliques));
+            let resultado_place = place(&pool, actuator, &plan, &cal, &kill_switch, now_ms);
+            fui.set_betting_now(None);
+            match resultado_place {
                 Ok(fills) => {
                     last_entry_at_ms = now_ms;
                     last_entry_round = round_key;

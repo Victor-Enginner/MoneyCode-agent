@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Casca do Console: barra de estado, kill switch sempre à vista e as quatro telas (rota por hash).
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { postJson, usePoll, type SaudeResp, type Tick } from './api';
 import { brl, ESTADO_INFO } from './fmt';
 import Operacao from './telas/Operacao';
@@ -19,6 +19,30 @@ type TelaId = (typeof TELAS)[number]['id'];
 function telaDoHash(): TelaId {
   const h = window.location.hash.replace(/^#\/?/, '');
   return (TELAS.find((t) => t.id === h)?.id ?? 'operacao') as TelaId;
+}
+
+// Segura o aviso um pouco depois do último clique: a ficha ainda anima no pano e o operador
+// precisa de um instante para ver que pode voltar a apostar.
+const AVISO_SEGURA_MS = 1500;
+
+/** Rótulo da entrada que o bot está clicando agora, mantido por AVISO_SEGURA_MS após terminar. */
+function useApostandoAgora(rotulo: string | null | undefined): string | null {
+  const [visivel, setVisivel] = useState<string | null>(null);
+  const ultimo = useRef<string | null>(null);
+  useEffect(() => {
+    if (rotulo) {
+      ultimo.current = rotulo;
+      setVisivel(rotulo);
+      return;
+    }
+    if (!ultimo.current) return;
+    const id = window.setTimeout(() => {
+      ultimo.current = null;
+      setVisivel(null);
+    }, AVISO_SEGURA_MS);
+    return () => window.clearTimeout(id);
+  }, [rotulo]);
+  return visivel;
 }
 
 const CAPTURA: Record<string, { rotulo: string; cor: string }> = {
@@ -52,6 +76,7 @@ export default function App() {
   const estado = offline ? { rotulo: 'Core offline', glifo: '✖', cor: 'text-bad' } : ESTADO_INFO[s?.state ?? ''] ?? { rotulo: s?.state ?? '—', glifo: '●', cor: 'text-muted' };
   const parado = saude.data?.core.parado ?? false;
   const cap = saude.data ? CAPTURA[saude.data.saude.captura] : null;
+  const apostando = useApostandoAgora(offline ? null : s?.betting_now);
 
   async function comando(rota: 'kill' | 'resume') {
     setAcao(rota === 'kill' ? 'Parando…' : 'Retomando…');
@@ -152,6 +177,14 @@ export default function App() {
         </nav>
       </header>
 
+      {apostando && (
+        <div className="border-b-2 border-warn bg-warn/15 px-4 py-3 text-warn" role="alert" aria-live="assertive">
+          <div className="text-base font-bold uppercase tracking-[0.15em]">✋ Bot apostando — não toque na mesa</div>
+          <div className="num mt-0.5 text-xs text-fg">
+            {apostando} · espere as fichas dele aparecerem no pano para colocar as suas
+          </div>
+        </div>
+      )}
       {acao && (
         <div className="flex items-center justify-between border-b border-line bg-panel-2 px-4 py-1.5 text-xs" role="status">
           <span>{acao}</span>
