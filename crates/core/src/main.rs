@@ -1240,6 +1240,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let watch_poll = balance_watch.clone();
         let session_ready_poll = session_ready.clone();
         let strip_poll = latest_strip.clone();
+        // Última fita sem encaixe já registrada no log (vive dentro da thread de leitura).
+        let mut ultima_fita_sem_encaixe: Vec<u8> = Vec::new();
 
         thread::spawn(move || loop {
             if let Some(tel) = live_act_poll.fetch_telemetry() {
@@ -1309,6 +1311,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 (bank_atom.load(Ordering::Relaxed) as f64) / 100.0,
                                 (tel.preview_cents as f64) / 100.0
                             );
+                        }
+                        Ok(report) if report.unmatched => {
+                            // Uma linha por fita diferente (a leitura roda várias vezes por segundo).
+                            if ultima_fita_sem_encaixe != tel.strip {
+                                println!(
+                                    "[FITA-SEM-ENCAIXE] fita={:?} não encaixa no histórico da sessão — nenhum giro gravado por ela (observer parado?)",
+                                    tel.strip
+                                );
+                                ultima_fita_sem_encaixe = tel.strip.clone();
+                            }
                         }
                         Ok(_) => {}
                         Err(err) => eprintln!("[TELEMETRIA-LIVE] falha ao sincronizar fita: {err}"),

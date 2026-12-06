@@ -38,6 +38,8 @@ pub struct StripSyncReport {
     pub inserted: usize,
     /// `true` quando a fita não pode ser correlacionada com o histórico e foi regravada como baseline.
     pub rebuilt: bool,
+    /// `true` quando a fita não encaixa no histórico da sessão: nada foi gravado.
+    pub unmatched: bool,
 }
 
 /// Lê os `limit` giros mais recentes do banco em ordem decrescente de recência (`[0]` = último sorteio).
@@ -341,12 +343,17 @@ pub fn sync_strip_to_db(
         return Ok(StripSyncReport::default());
     }
     let newest = read_session_newest_numbers(pool, MAX_STRIP)?;
-    // Sem sobreposição com histórico existente (reconexão, fita reordenada pelo SPA): grava no
-    // máximo o giro do topo — e só se ele não entrou nos últimos 35 s. Nunca regrava a fita.
-    let (new_count, rebuilt) = match overlap_new_spins(&strip, &newest) {
-        Some(n) => (n, newest.is_empty() && n == strip.len()),
-        None => (1, false),
+    // Sem sobreposição com o histórico (reconexão, fita reordenada pelo SPA, fita congelada):
+    // NÃO grava nada. Antes gravava "o topo, se não entrou nos últimos 35 s" — com a fita
+    // congelada isso inventava o mesmo número a cada ~35 s (06/12: seis 11 seguidos), e giro
+    // inventado vira sequência falsa para os padrões. Perder um giro é melhor que inventar.
+    let Some(new_count) = overlap_new_spins(&strip, &newest) else {
+        return Ok(StripSyncReport {
+            unmatched: true,
+            ..StripSyncReport::default()
+        });
     };
+    let rebuilt = newest.is_empty() && new_count == strip.len();
     if new_count == 0 {
         return Ok(StripSyncReport::default());
     }
@@ -390,7 +397,11 @@ pub fn sync_strip_to_db(
         }
     }
 
-    Ok(StripSyncReport { inserted, rebuilt })
+    Ok(StripSyncReport {
+        inserted,
+        rebuilt,
+        unmatched: false,
+    })
 }
 
 #[cfg(test)]
@@ -618,18 +629,38 @@ mod tests {
     }
 
     #[test]
-    fn reconexao_sem_sobreposicao_grava_so_o_topo_e_nunca_a_fita() {
+    fn reconexao_sem_sobreposicao_nao_grava_nada() {
         let pool = init_pool(":memory:").expect("pool");
         let t0 = 1_730_000_000_000;
         sync_strip_to_db(&pool, &[1u8, 2, 3, 4, 5, 6], "gc", t0).expect("baseline");
-        // Reconexão: a fita volta embaralhada/sem encaixe com o banco.
+        // Reconexão: a fita volta embaralhada/sem encaixe com o banco. Sem encaixe não há como
+        // saber o que é giro novo: perder um giro é melhor que inventar um.
         let strip = [30u8, 31, 32, 33, 34, 35, 36, 7, 8, 9, 10, 11];
         let r = sync_strip_to_db(&pool, &strip, "gc", t0 + 50_000).expect("sync");
-        assert_eq!(r.inserted, 1, "só o giro do topo pode entrar");
-        // A mesma fita relida segundos depois não grava nada (topo já está nos últimos 35 s).
-        let r2 = sync_strip_to_db(&pool, &strip, "gc", t0 + 52_000).expect("sync");
-        assert_eq!(r2.inserted, 0);
-        assert_eq!(read_newest_numbers(&pool, 50).expect("read").len(), 7);
+        assert_eq!(r.inserted, 0, "sem encaixe nada entra");
+        assert!(r.unmatched, "o core precisa saber que a fita não encaixa");
+        assert_eq!(read_newest_numbers(&pool, 50).expect("read").len(), 6);
+    }
+
+    #[test]
+    fn fita_congelada_sem_encaixe_nao_inventa_o_mesmo_numero_a_cada_35s() {
+        // Caso real de 06/12 05:57: observer parado, fita congelada em [11, 12, 26, ...] e o banco
+        // com um histórico que não encaixa nela. O core gravava um 11 novo a cada ~35 s (6 seguidos).
+        let pool = init_pool(":memory:").expect("pool");
+        let t0 = 1_730_000_000_000;
+        for (i, n) in [14u8, 14, 19, 18, 15, 26, 12, 11].iter().enumerate() {
+            insert_spin(&pool, &NewSpin {
+                spin_id: format!("rid-{i}"), number: *n, ts: t0 + i as i64 * 40_000,
+                source: SpinSource::Mo, received_at: t0, latency_ms: Some(0),
+            }).expect("rid");
+        }
+        let congelada = [11u8, 12, 26, 15, 18, 12, 19, 0, 5, 19, 21, 32];
+        let fim = t0 + 7 * 40_000 + OBSERVER_ALIVE_MS + 1;
+        for k in 0..6 {
+            let r = sync_strip_to_db(&pool, &congelada, "gc", fim + k * 35_300).expect("sync");
+            assert_eq!(r.inserted, 0, "leitura {k}: fita congelada não vira giro");
+        }
+        assert_eq!(read_newest_numbers(&pool, 50).expect("read").len(), 8);
     }
 
     #[test]
