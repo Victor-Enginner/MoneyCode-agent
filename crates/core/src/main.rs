@@ -8,6 +8,7 @@ use monster_core::balance_audit::{BalanceWatch, WatchEvent};
 use monster_core::caution::{Caution, CautionChange};
 use monster_core::money_guard::{GuardEvent, MoneyGuard};
 use monster_core::operacao::{Operacao, Origem, ALLOWED_BASES};
+use monster_core::saude::Saude;
 use monster_core::shadow::{ShadowRunner, ShadowSettle, ShadowStats, SHADOW_CARDS};
 use monster_core::{
     boot_reconcile, build_brain_snapshot, evaluate_all_matchers_history,
@@ -548,7 +549,13 @@ fn apply_operacao(
 /// Monte Carlo da ficha nova com a banca de agora. `Ok((p_ruina, dd_p95))` ou o motivo da recusa.
 fn mc_gate(base: u64, live_cfg: &Arc<Mutex<Cfg>>, bankroll: &Arc<AtomicI64>) -> Result<(f64, u64), String> {
     let mut candidate = cfg_snapshot(live_cfg);
-    let bank = bankroll.load(Ordering::Relaxed).max(1);
+    let bank = bankroll.load(Ordering::Relaxed);
+    if bank <= 0 {
+        return Err(
+            "A banca da mesa ainda não foi lida (captura fora ou mesa fechada). O Monte Carlo precisa do saldo real: abra a mesa e tente de novo."
+                .to_string(),
+        );
+    }
     let antes = candidate.base_cents;
     candidate.base_cents = base;
     let mc = run_monte_carlo(&McParams { initial_bankroll_cents: bank, cfg: candidate, ..McParams::default() });
@@ -666,6 +673,39 @@ fn serve_console(stream: &mut std::net::TcpStream, first_line: &str) {
     }
 }
 
+/// Sonda de saúde em thread própria (5 s): sidecar, Chrome dedicado e último giro do banco.
+/// Nunca bloqueia o painel: a rota `/api/saude` só lê a última fotografia.
+fn spawn_saude_probe(pool: SqlitePool) -> Arc<Mutex<Saude>> {
+    use monster_core::saude::{classifica, http_get, parse_abas, parse_sidecar};
+    let shared = Arc::new(Mutex::new(Saude::default()));
+    let out = shared.clone();
+    thread::spawn(move || loop {
+        let t = Duration::from_millis(800);
+        let sidecar = http_get("127.0.0.1:8790", "/health", t).and_then(|b| parse_sidecar(&b));
+        let chrome = http_get("127.0.0.1:9222", "/json/list", t).and_then(|b| parse_abas(&b));
+        let ultimo_giro_ts = pool
+            .with_conn(|conn| {
+                conn.query_row("SELECT MAX(ts) FROM spins", [], |r| r.get::<_, Option<i64>>(0))
+            })
+            .ok()
+            .flatten();
+        let agora = now_unix_ms();
+        let foto = Saude {
+            medido_em: agora,
+            captura: classifica(sidecar.as_ref(), ultimo_giro_ts, agora),
+            sidecar,
+            chrome,
+            ultimo_giro_ts,
+        };
+        match out.lock() {
+            Ok(mut g) => *g = foto,
+            Err(poisoned) => *poisoned.into_inner() = foto,
+        }
+        thread::sleep(Duration::from_secs(5));
+    });
+    shared
+}
+
 /// Dependências do servidor HTTP da FUI, agrupadas: são oito e a ordem posicional
 /// não diz nada na chamada.
 struct FuiServerDeps {
@@ -677,6 +717,8 @@ struct FuiServerDeps {
     bankroll: Arc<AtomicI64>,
     tuning: Arc<Mutex<MatcherTuning>>,
     operacao: Arc<Mutex<Operacao>>,
+    saude: Arc<Mutex<Saude>>,
+    modo: &'static str,
 }
 
 fn spawn_fui_http_server(deps: FuiServerDeps) {
@@ -690,6 +732,8 @@ fn spawn_fui_http_server(deps: FuiServerDeps) {
             bankroll,
             tuning,
             operacao,
+            saude,
+            modo,
         } = deps;
         let boot_instant = std::time::Instant::now();
         let Ok(listener) = TcpListener::bind("127.0.0.1:8791") else {
@@ -877,6 +921,17 @@ fn spawn_fui_http_server(deps: FuiServerDeps) {
                     ),
                 };
                 send_json(&mut stream, status, &payload);
+            } else if first_line.starts_with("GET /api/saude") {
+                let foto = saude.lock().map(|g| g.clone()).unwrap_or_default();
+                let payload = serde_json::json!({
+                    "core": {
+                        "modo": modo,
+                        "parado": kill_switch.is_tripped(),
+                        "uptime_sec": boot_instant.elapsed().as_secs(),
+                    },
+                    "saude": foto,
+                });
+                send_json(&mut stream, "200 OK", &payload);
             } else if first_line.starts_with("GET /api/ajustes") {
                 let op = operacao_snapshot(&operacao);
                 // `?banca=8000`: banca de referência (centavos) para a tela simular antes de ter mesa.
@@ -1289,6 +1344,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bankroll: shared_bankroll_cents.clone(),
         tuning: tuning.clone(),
         operacao: operacao.clone(),
+        saude: spawn_saude_probe(pool.clone()),
+        modo: if matches!(mode, ExecutionMode::Live) { "live" } else { "dry-run" },
     });
 
     let mut spins_since_blow = cfg.cooldown_spins;

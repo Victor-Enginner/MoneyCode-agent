@@ -15,6 +15,7 @@ pub mod lab;
 pub mod money_guard;
 pub mod operacao;
 pub mod reconciler;
+pub mod saude;
 pub mod shadow;
 pub mod table_stats;
 pub mod terminals;
