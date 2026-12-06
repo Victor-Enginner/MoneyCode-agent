@@ -118,7 +118,10 @@ if (-not $CdpAlive) {
     Start-Process -FilePath $ChromeExe -ArgumentList @(
         "--remote-debugging-port=9222", "--user-data-dir=$ProfileDir", "--no-sandbox",
         "--disable-features=RendererCodeIntegrity", "--disable-blink-features=AutomationControlled",
-        "--test-type", "--no-first-run", "--no-default-browser-check", "--start-maximized", $TargetUrl
+        "--test-type", "--no-first-run", "--no-default-browser-check", "--start-maximized",
+        # Mesa escondida atras de outra janela nao pode ficar lenta: os mesmos flags do watchdog.
+        "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows", $TargetUrl
     )
     Start-Sleep -Seconds 3
 }
