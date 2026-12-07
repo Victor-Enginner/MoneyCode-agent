@@ -10,6 +10,13 @@ gerencia escada de apostas e expõe tudo em UI. Roda 24h sem supervisão.
 Entregue código compilando, testado, com commits pequenos.
 NÃO peça confirmação. NÃO resuma. NÃO explique o óbvio. Produza arquivos.
 
+### 0.1 Sistema em produção — comece por aqui
+O sistema já roda em live. Antes de **corrigir, diagnosticar ou mudar** qualquer coisa, leia
+`docs/runbooks/MANUTENCAO.md`: mapa dos processos, onde mexer, comandos de teste, etiquetas do log,
+problemas já resolvidos e regras que não se quebram. Problema na mesa → rode
+`scripts/diagnostico.ps1` primeiro. Teste que reproduz → correção → suíte inteira verde (seção 5 do
+runbook) → commit pequeno. Quem põe no ar é o operador, com o atalho MONSTER LIVE.
+
 ## 1. Invariantes (violar = bug crítico)
 
 1. DINHEIRO É INTEIRO EM CENTAVOS (`u64`/`i64`). Zero `f64` para valor.

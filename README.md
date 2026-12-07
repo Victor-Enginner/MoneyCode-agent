@@ -277,6 +277,9 @@ Alertas: entrada executada, estouro de escada, stop loss, fonte de dados caída,
 
 ## 11. Para desenvolvedores
 
+> **Consertar ou mudar o sistema:** comece por [docs/runbooks/MANUTENCAO.md](docs/runbooks/MANUTENCAO.md)
+> e pelo diagnóstico `scripts\diagnostico.ps1`.
+
 | Parte | Linguagem | Pasta |
 |---|---|---|
 | Core: DAG de decisão, risco/escada, executor, store, laboratório | Rust | `crates/` |

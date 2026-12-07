@@ -1,0 +1,51 @@
+{
+  "v": 1,
+  "mesas": [
+    {
+      "id": "brasileira",
+      "ligada": true
+    },
+    {
+      "id": "immersive",
+      "ligada": false
+    }
+  ],
+  "fichas": {
+    "por_fora_cents": 20,
+    "numero_cents": 10
+  },
+  "apenas_por_fora": true,
+  "padroes": {
+    "coluna": {
+      "min": 3,
+      "max": 6
+    },
+    "duzia": {
+      "min": 4,
+      "max": 6
+    },
+    "cor": {
+      "min": 6,
+      "max": 12
+    },
+    "alto_baixo": {
+      "min": 6,
+      "max": 12
+    },
+    "par_impar": {
+      "min": 6,
+      "max": 12
+    },
+    "disabled": [
+      "setor_vies",
+      "setor_vies_duzia",
+      "cluster_final",
+      "cluster_terminal",
+      "script_familia_369",
+      "invictor_conservadora",
+      "invictor_arrojada",
+      "script_espelhos_gemeos",
+      "script_familia_057"
+    ]
+  }
+}
