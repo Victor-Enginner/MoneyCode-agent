@@ -1,0 +1,26 @@
+{
+  "coluna": {
+    "min": 3,
+    "max": 6
+  },
+  "duzia": {
+    "min": 4,
+    "max": 6
+  },
+  "cor": {
+    "min": 6,
+    "max": 12
+  },
+  "alto_baixo": {
+    "min": 6,
+    "max": 12
+  },
+  "par_impar": {
+    "min": 6,
+    "max": 12
+  },
+  "disabled": [
+    "setor_vies",
+    "setor_vies_duzia"
+  ]
+}
